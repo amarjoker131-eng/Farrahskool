@@ -1,0 +1,6 @@
+{
+  "name": "المراجعة الذكية — تعلم مع فرح",
+  "description": "منصة ذكية لمراجعة دروس المنهاج الجزائري لجميع الأطوار (ابتدائي، متوسط، ثانوي) بأساليب تفاعلية وحديثة",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

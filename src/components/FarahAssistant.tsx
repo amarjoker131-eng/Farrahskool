@@ -1,0 +1,1566 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Award,
+  BookOpen,
+  CheckCircle2,
+  Clock,
+  Headphones,
+  HelpCircle,
+  Lightbulb,
+  Loader2,
+  Maximize2,
+  MessageCircle,
+  Mic,
+  MicOff,
+  Minimize2,
+  Pause,
+  Play,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  SkipForward,
+  Sparkles,
+  Square,
+  Trash2,
+  Volume2,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import farahMascotImg from '../assets/images/farah_mascot_guide_1797171061656.jpg';
+import {
+  analyzeMistakesWithFarah,
+  evaluateOralAnswer,
+  getSafeAiFirstName,
+  isOnline,
+  type OralQuestionResult,
+  requestOralQuestion,
+  streamFarahChat,
+} from '../services/aiService';
+import { speechInputService } from '../services/speechInputService';
+import { speechQueue, type SpeechQueueState } from '../services/speechQueue';
+import {
+  useAppStore,
+  useAssistantPrefs,
+  useVoicePrefs,
+} from '../store/useAppStore';
+import type {
+  CurriculumLesson,
+  CurriculumSubject,
+  FarahActionMode,
+  FarahChatMessage,
+  MistakeRecord,
+  StudentProfile,
+} from '../types/curriculum';
+import { MathText } from './MathText';
+
+export interface FarahOpenEventDetail {
+  mode?: FarahActionMode;
+  prompt?: string;
+  autoSubmit?: boolean;
+  voiceMode?: boolean;
+}
+
+export function openFarahAssistant(detail?: FarahOpenEventDetail): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent<FarahOpenEventDetail>('farah-assistant:open', { detail }));
+}
+
+interface FarahAssistantProps {
+  profile: StudentProfile;
+  subject?: CurriculumSubject | null;
+  lesson?: CurriculumLesson | null;
+  cardTitle?: string;
+  mistakes?: MistakeRecord[];
+}
+
+const MODE_TABS: Array<{ id: FarahActionMode; label: string }> = [
+  { id: 'chat', label: 'اسأل فرح' },
+  { id: 'oral_quiz', label: 'اختبرني شفهياً' },
+  { id: 'feynman', label: 'اشرحه بكلماتك' },
+  { id: 'mistakes', label: 'تحليل أخطائي' },
+  { id: 'rapid_review', label: 'مراجعة دقيقتين' },
+  { id: 'study_artifacts', label: 'ملخص وحيل' },
+];
+
+function createMsgId(): string {
+  return `fm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export const FarahAssistant: React.FC<FarahAssistantProps> = ({
+  profile,
+  subject,
+  lesson,
+  cardTitle,
+  mistakes = [],
+}) => {
+  const assistantPrefs = useAssistantPrefs();
+  const voicePrefs = useVoicePrefs();
+  const {
+    farahChatsByKey,
+    assistantUsageToday,
+    appendFarahMessage,
+    updateFarahMessage,
+    clearFarahChat,
+    addAssistantUsageSeconds,
+    updateAssistantPrefs,
+    addXp,
+  } = useAppStore();
+
+  const [isOpen, setIsOpen] = useState(false);
+  const [voiceModeOpen, setVoiceModeOpen] = useState(false);
+  const [mode, setMode] = useState<FarahActionMode>('chat');
+  const [inputText, setInputText] = useState('');
+  const [streaming, setStreaming] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [interimText, setInterimText] = useState('');
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [online, setOnline] = useState(() => isOnline());
+  const [showMicConsent, setShowMicConsent] = useState(false);
+  const [pendingMicVoiceMode, setPendingMicVoiceMode] = useState(false);
+
+  // Oral quiz & interactive exercise states
+  const [activeOralQuestion, setActiveOralQuestion] = useState<OralQuestionResult | null>(null);
+  const [askedQuestions, setAskedQuestions] = useState<string[]>([]);
+  const [revealedExerciseAnswers, setRevealedExerciseAnswers] = useState<Record<string, boolean>>({});
+
+  // Speech playback state
+  const [queueState, setQueueState] = useState<SpeechQueueState>(() => speechQueue.getState());
+
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  const chatKey = `${profile.id}:${lesson?.id ?? 'general'}`;
+  const messages = useMemo(
+    () => farahChatsByKey?.[chatKey] ?? [],
+    [farahChatsByKey, chatKey]
+  );
+
+  // Parental daily time limit check
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const usedSecondsToday =
+    assistantUsageToday?.date === todayStr ? assistantUsageToday.seconds : 0;
+  const limitSeconds = Math.max(5, assistantPrefs.parentalDailyMinutesLimit) * 60;
+  const parentalLimitReached =
+    assistantPrefs.parentalModeEnabled && usedSecondsToday >= limitSeconds;
+  const remainingMinutes = Math.max(0, Math.ceil((limitSeconds - usedSecondsToday) / 60));
+
+  const safeFirstName = getSafeAiFirstName(profile, assistantPrefs.shareFirstNameWithAi);
+
+  // Subscribe to online/offline status & speechQueue state
+  useEffect(() => {
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    const unsubQueue = speechQueue.subscribe(setQueueState);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      unsubQueue();
+    };
+  }, []);
+
+  // Track assistant usage time every 5s when assistant is open
+  useEffect(() => {
+    if (!isOpen && !voiceModeOpen) return;
+    const id = window.setInterval(() => {
+      addAssistantUsageSeconds(5);
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [isOpen, voiceModeOpen, addAssistantUsageSeconds]);
+
+  // Reset oral question when switching lesson
+  useEffect(() => {
+    setActiveOralQuestion(null);
+    setAskedQuestions([]);
+    setErrorBanner(null);
+  }, [lesson?.id]);
+
+  // Auto-scroll inside chat container only
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, [messages.length, streaming, mode]);
+
+  // Stop speech & mic cleanly when assistant disabled or closed completely
+  useEffect(() => {
+    if (!assistantPrefs.enabled) {
+      setIsOpen(false);
+      setVoiceModeOpen(false);
+      speechInputService.stopListening();
+      speechQueue.stop();
+    }
+  }, [assistantPrefs.enabled]);
+
+  const speakTextWithFarah = useCallback(
+    (text: string, messageId?: string) => {
+      if (!text.trim() || voicePrefs.appMuted || voicePrefs.volume <= 0) return;
+      void speechQueue.speakLongText(text, {
+        messageId,
+        voiceSource: assistantPrefs.voiceSource,
+        rate: assistantPrefs.speechRate,
+        volume: voicePrefs.volume,
+        voiceURI: voicePrefs.voiceURI,
+        muted: voicePrefs.appMuted,
+      });
+    },
+    [
+      assistantPrefs.voiceSource,
+      assistantPrefs.speechRate,
+      voicePrefs.appMuted,
+      voicePrefs.volume,
+      voicePrefs.voiceURI,
+    ]
+  );
+
+  const guardCanCallAi = useCallback((): boolean => {
+    setErrorBanner(null);
+    if (!online) {
+      setErrorBanner('أنت الآن بدون إنترنت. تتوقف فرح الذكية مؤقتاً وتبقى الدروس والبطاقات والألعاب شغالة.');
+      return false;
+    }
+    if (parentalLimitReached) {
+      setErrorBanner('انتهى وقت المساعدة الذكية لليوم وفق وضع الأهل! واصل مراجعتك في البطاقات والألعاب.');
+      return false;
+    }
+    return true;
+  }, [online, parentalLimitReached]);
+
+  const runStreamTask = useCallback(
+    async (
+      userVisibleText: string,
+      taskType: 'chat' | 'simplify' | 'artifacts' | 'rapid_review',
+      targetMode: FarahActionMode,
+      speakReply = true
+    ) => {
+      if (streaming || !guardCanCallAi()) return;
+
+      const userMsg: FarahChatMessage = {
+        id: createMsgId(),
+        role: 'user',
+        content: userVisibleText,
+        mode: targetMode,
+        createdAt: Date.now(),
+      };
+      const assistantMsgId = createMsgId();
+      const placeholderAssistant: FarahChatMessage = {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: '',
+        mode: targetMode,
+        createdAt: Date.now() + 1,
+      };
+
+      appendFarahMessage(chatKey, userMsg);
+      appendFarahMessage(chatKey, placeholderAssistant);
+      setStreaming(true);
+
+      const historyForApi = [...messages.slice(-5), userMsg].map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+
+      streamAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      streamAbortRef.current = ctrl;
+
+      try {
+        const finalText = await streamFarahChat(
+          {
+            profile,
+            shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
+            subject,
+            lesson,
+            cardTitle,
+            taskType,
+            messages: historyForApi,
+          },
+          {
+            signal: ctrl.signal,
+            onDelta: (fullSoFar) => {
+              updateFarahMessage(chatKey, assistantMsgId, { content: fullSoFar });
+            },
+          }
+        );
+
+        updateFarahMessage(chatKey, assistantMsgId, { content: finalText });
+        addXp(4, subject?.id, 1);
+        if (speakReply) {
+          speakTextWithFarah(finalText, assistantMsgId);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'تعذر الاتصال بالمساعدة فرح حالياً.';
+        updateFarahMessage(chatKey, assistantMsgId, {
+          content: `عذراً، ${msg}`,
+        });
+        setErrorBanner(msg);
+      } finally {
+        setStreaming(false);
+        streamAbortRef.current = null;
+      }
+    },
+    [
+      streaming,
+      guardCanCallAi,
+      appendFarahMessage,
+      chatKey,
+      messages,
+      profile,
+      assistantPrefs.shareFirstNameWithAi,
+      subject,
+      lesson,
+      cardTitle,
+      updateFarahMessage,
+      addXp,
+      speakTextWithFarah,
+    ]
+  );
+
+  const handleAskOralQuestion = useCallback(async () => {
+    if (streaming || !guardCanCallAi()) return;
+    if (!lesson) {
+      setErrorBanner('افتح درساً أولاً لتتمكن فرح من اختبارك شفهياً في محتواه.');
+      return;
+    }
+
+    setStreaming(true);
+    try {
+      const q = await requestOralQuestion({
+        profile,
+        shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
+        subject,
+        lesson,
+        askedQuestions,
+      });
+      setActiveOralQuestion(q);
+      setAskedQuestions((prev) => [...prev.slice(-6), q.question]);
+
+      const msgId = createMsgId();
+      const displayText = `${q.question}${q.hint ? `\n💡 تلميح: ${q.hint}` : ''}`;
+      appendFarahMessage(chatKey, {
+        id: msgId,
+        role: 'assistant',
+        content: displayText,
+        mode: 'oral_quiz',
+        createdAt: Date.now(),
+      });
+      speakTextWithFarah(q.question, msgId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'تعذر تحضير سؤال شفهي الآن.');
+    } finally {
+      setStreaming(false);
+    }
+  }, [
+    streaming,
+    guardCanCallAi,
+    lesson,
+    profile,
+    assistantPrefs.shareFirstNameWithAi,
+    subject,
+    askedQuestions,
+    appendFarahMessage,
+    chatKey,
+    speakTextWithFarah,
+  ]);
+
+  const handleAnalyzeMistakes = useCallback(async () => {
+    if (streaming || !guardCanCallAi()) return;
+    if (mistakes.length === 0) {
+      const msgId = createMsgId();
+      const emptyMsg = safeFirstName
+        ? `رائع يا ${safeFirstName}! سجل أخطائك نظيف تماماً الآن، واصل حل التمارين والألعاب.`
+        : 'سجل أخطائك نظيف تماماً الآن! واصل حل التمارين والألعاب.';
+      appendFarahMessage(chatKey, {
+        id: msgId,
+        role: 'assistant',
+        content: emptyMsg,
+        mode: 'mistakes',
+        createdAt: Date.now(),
+      });
+      speakTextWithFarah(emptyMsg, msgId);
+      return;
+    }
+
+    setStreaming(true);
+    appendFarahMessage(chatKey, {
+      id: createMsgId(),
+      role: 'user',
+      content: `حلّلي أخطائي (${mistakes.length}) واقترحي خطة مراجعة قصيرة.`,
+      mode: 'mistakes',
+      createdAt: Date.now(),
+    });
+
+    try {
+      const plan = await analyzeMistakesWithFarah({
+        profile,
+        shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
+        subjectName: subject?.name,
+        lessonTitle: lesson?.title,
+        mistakes,
+      });
+      const msgId = createMsgId();
+      appendFarahMessage(chatKey, {
+        id: msgId,
+        role: 'assistant',
+        content: plan.summary,
+        mode: 'mistakes',
+        createdAt: Date.now() + 1,
+        mistakePlan: plan,
+      });
+      speakTextWithFarah(`${plan.summary}. ${plan.encouragement}`, msgId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'تعذر تحليل الأخطاء حالياً.');
+    } finally {
+      setStreaming(false);
+    }
+  }, [
+    streaming,
+    guardCanCallAi,
+    mistakes,
+    safeFirstName,
+    appendFarahMessage,
+    chatKey,
+    speakTextWithFarah,
+    profile,
+    assistantPrefs.shareFirstNameWithAi,
+    subject?.name,
+    lesson?.title,
+  ]);
+
+  const handleSubmitStudentInput = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text || streaming) return;
+      setInputText('');
+
+      if ((mode === 'oral_quiz' || mode === 'feynman') && lesson) {
+        if (!guardCanCallAi()) return;
+        const userMsg: FarahChatMessage = {
+          id: createMsgId(),
+          role: 'user',
+          content: text,
+          mode,
+          createdAt: Date.now(),
+        };
+        appendFarahMessage(chatKey, userMsg);
+        setStreaming(true);
+        try {
+          const evalRes = await evaluateOralAnswer({
+            profile,
+            shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
+            subject,
+            lesson,
+            question: activeOralQuestion?.question,
+            studentAnswer: text,
+            mode,
+          });
+
+          const msgId = createMsgId();
+          appendFarahMessage(chatKey, {
+            id: msgId,
+            role: 'assistant',
+            content: evalRes.encouragement,
+            mode,
+            createdAt: Date.now() + 1,
+            oralEval: evalRes,
+          });
+          if (evalRes.score >= 6) {
+            addXp(8, subject?.id, 1);
+          } else {
+            addXp(3, subject?.id, 1);
+          }
+
+          const spokenSummary = [
+            `نتيجتك ${evalRes.score} من 10.`,
+            evalRes.whatWasRight[0] ? `أصبت في: ${evalRes.whatWasRight[0]}.` : '',
+            evalRes.whatToFix[0] ? `نقطة للتحسين: ${evalRes.whatToFix[0]}.` : '',
+            evalRes.encouragement,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          speakTextWithFarah(spokenSummary, msgId);
+          if (mode === 'oral_quiz') {
+            setActiveOralQuestion(null);
+          }
+        } catch (err) {
+          setErrorBanner(err instanceof Error ? err.message : 'تعذر تقييم إجابتك حالياً.');
+        } finally {
+          setStreaming(false);
+        }
+        return;
+      }
+
+      const taskType =
+        mode === 'rapid_review'
+          ? 'rapid_review'
+          : mode === 'study_artifacts'
+            ? 'artifacts'
+            : 'chat';
+      await runStreamTask(text, taskType, mode, true);
+    },
+    [
+      streaming,
+      mode,
+      lesson,
+      guardCanCallAi,
+      appendFarahMessage,
+      chatKey,
+      profile,
+      assistantPrefs.shareFirstNameWithAi,
+      subject,
+      activeOralQuestion?.question,
+      addXp,
+      speakTextWithFarah,
+      runStreamTask,
+    ]
+  );
+
+  // Global custom event listener so LessonStudio & SmartMistakeReviewPage can trigger Farah directly
+  useEffect(() => {
+    const onOpenEvent = (ev: Event) => {
+      if (!assistantPrefs.enabled) return;
+      const custom = ev as CustomEvent<FarahOpenEventDetail | undefined>;
+      const detail = custom.detail ?? {};
+      setIsOpen(true);
+      if (detail.voiceMode) setVoiceModeOpen(true);
+      if (detail.mode) setMode(detail.mode);
+      if (detail.prompt) {
+        if (detail.autoSubmit) {
+          const targetMode = detail.mode ?? 'chat';
+          const task =
+            targetMode === 'rapid_review'
+              ? 'rapid_review'
+              : targetMode === 'study_artifacts'
+                ? 'artifacts'
+                : detail.prompt.includes('أبسط') || detail.prompt.includes('يومي')
+                  ? 'simplify'
+                  : 'chat';
+          void runStreamTask(detail.prompt, task, targetMode, true);
+        } else {
+          setInputText(detail.prompt);
+        }
+      } else if (detail.mode === 'mistakes') {
+        void handleAnalyzeMistakes();
+      }
+    };
+
+    window.addEventListener('farah-assistant:open', onOpenEvent);
+    return () => window.removeEventListener('farah-assistant:open', onOpenEvent);
+  }, [assistantPrefs.enabled, handleAnalyzeMistakes, runStreamTask]);
+
+  const actuallyStartMic = useCallback(
+    (autoSubmitVoice: boolean) => {
+      if (!assistantPrefs.micEnabled) {
+        setErrorBanner('تم إيقاف الميكروفون من إعدادات الحساب؛ يمكنك الكتابة مباشرة.');
+        return;
+      }
+      if (listening) {
+        speechInputService.stopListening();
+        return;
+      }
+      setErrorBanner(null);
+      setInterimText('');
+      setListening(true);
+
+      void speechInputService.startListening({
+        language: subject?.language ?? 'ar',
+        silenceTimeoutMs: 7500,
+        onInterim: (partial) => {
+          setInterimText(partial);
+        },
+        onTranscribing: (busy) => {
+          setTranscribing(busy);
+        },
+        onFinal: (finalText) => {
+          setInterimText('');
+          if (autoSubmitVoice) {
+            void handleSubmitStudentInput(finalText);
+          } else {
+            setInputText((prev) => (prev ? `${prev} ${finalText}` : finalText));
+          }
+        },
+        onError: (msg, permDenied) => {
+          setErrorBanner(msg);
+          if (permDenied) {
+            setInterimText('');
+          }
+        },
+        onEnd: () => {
+          setListening(false);
+          setTranscribing(false);
+        },
+      });
+    },
+    [assistantPrefs.micEnabled, listening, subject?.language, handleSubmitStudentInput]
+  );
+
+  const handleMicPress = (autoSubmitVoice: boolean) => {
+    if (!assistantPrefs.micEnabled) {
+      setErrorBanner('الميكروفون مغلق في الإعدادات. فعّله من إعدادات الحساب أو اكتب سؤالك.');
+      return;
+    }
+    if (listening) {
+      speechInputService.stopListening();
+      return;
+    }
+    // Always silence Farah immediately before mic starts
+    speechInputService.stopAllFarahSpeechBeforeMic();
+
+    if (!speechInputService.hasMicConsentAccepted()) {
+      setPendingMicVoiceMode(autoSubmitVoice);
+      setShowMicConsent(true);
+      return;
+    }
+    actuallyStartMic(autoSubmitVoice);
+  };
+
+  if (!assistantPrefs.enabled) {
+    return null;
+  }
+
+  const lastAssistantMsg = [...messages].reverse().find((m) => m.role === 'assistant');
+  const voiceState: 'speaking' | 'listening' | 'thinking' | 'idle' = listening || transcribing
+    ? 'listening'
+    : streaming
+      ? 'thinking'
+      : queueState.status === 'playing'
+        ? 'speaking'
+        : 'idle';
+
+  return (
+    <>
+      {/* =====================================================================
+       * Floating Circular Farah Portrait Button
+       * ===================================================================*/}
+      {!isOpen && !voiceModeOpen && (
+        <button
+          type="button"
+          onClick={() => setIsOpen(true)}
+          aria-label="افتح المساعدة الذكية فرح"
+          title="اسأل فرح"
+          className="fixed bottom-20 left-4 z-40 group flex items-center gap-2 rounded-full p-[3px] bg-gradient-to-br from-emerald-400 via-sky-500 to-amber-400 shadow-xl hover:scale-105 active:scale-95 transition-transform"
+        >
+          <div className="relative w-14 h-14 rounded-full overflow-hidden bg-white dark:bg-slate-900 border-2 border-white dark:border-slate-900">
+            <img
+              src={farahMascotImg}
+              alt="فرح المساعدة الذكية"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+          </div>
+          {queueState.status === 'playing' && (
+            <span className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow">
+              <Volume2 className="w-3.5 h-3.5" />
+            </span>
+          )}
+        </button>
+      )}
+
+      {/* =====================================================================
+       * 70%-Height Bottom Sheet Drawer with Colorful Gradient Border
+       * ===================================================================*/}
+      <AnimatePresence>
+        {isOpen && !voiceModeOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            dir="rtl"
+            className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-end justify-center p-0 sm:p-4"
+            onClick={() => {
+              speechInputService.stopListening();
+              setIsOpen(false);
+            }}
+          >
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-xl h-[70dvh] rounded-t-[28px] sm:rounded-[28px] p-[2.5px] bg-gradient-to-br from-emerald-400 via-sky-500 to-amber-400 shadow-2xl flex flex-col overflow-hidden"
+            >
+              <div className="w-full h-full rounded-t-[26px] sm:rounded-[26px] bg-white dark:bg-slate-900 flex flex-col overflow-hidden">
+                {/* Drawer Header */}
+                <div className="shrink-0 px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/85 dark:bg-slate-900">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={farahMascotImg}
+                      alt="فرح"
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 rounded-full object-cover border-2 border-emerald-400 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <h2 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                          فرح — معلمتك الذكية
+                        </h2>
+                        {assistantPrefs.parentalModeEnabled && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 text-[10px] font-extrabold shrink-0 tabular-nums">
+                            <Clock className="w-3 h-3" />
+                            {remainingMinutes} د
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+                        {lesson ? `${subject?.name ? `${subject.name} · ` : ''}${lesson.title}` : 'مراجعة عامة'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setVoiceModeOpen(true)}
+                      title="وضع المحادثة الصوتية بملء الشاشة"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold min-h-[34px]"
+                    >
+                      <Headphones className="w-3.5 h-3.5" />
+                      <span className="hidden xs:inline">صوتي</span>
+                      <Maximize2 className="w-3 h-3" />
+                    </button>
+
+                    {messages.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          speechQueue.stop();
+                          clearFarahChat(chatKey);
+                          setActiveOralQuestion(null);
+                        }}
+                        aria-label="مسح محادثة هذا الدرس"
+                        title="مسح محادثة هذا الدرس"
+                        className="w-8 h-8 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 flex items-center justify-center"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        speechInputService.stopListening();
+                        setIsOpen(false);
+                      }}
+                      aria-label="إغلاق نافذة فرح"
+                      className="w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Mode Tabs */}
+                <div className="shrink-0 px-3 py-2 border-b border-slate-100 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  {MODE_TABS.map((t) => {
+                    const active = mode === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setMode(t.id);
+                          setErrorBanner(null);
+                        }}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-extrabold whitespace-nowrap shrink-0 min-h-[34px] transition-colors ${
+                          active
+                            ? 'bg-gradient-to-l from-emerald-600 to-sky-600 text-white shadow-xs'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Offline / Parental / Error Banners */}
+                {!online && (
+                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 px-3 py-2 flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+                    <WifiOff className="w-4 h-4 shrink-0 text-amber-600" />
+                    <span>بدون إنترنت حالياً — تتوقف فرح الذكية مؤقتاً وتبقى الدروس والبطاقات والألعاب شغالة.</span>
+                  </div>
+                )}
+
+                {parentalLimitReached && (
+                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 px-3 py-2 flex items-center gap-2 text-xs font-bold text-rose-900 dark:text-rose-200">
+                    <ShieldAlert className="w-4 h-4 shrink-0 text-rose-600" />
+                    <span>انتهى حد الاستخدام اليومي لوضع الأهل ({assistantPrefs.parentalDailyMinutesLimit} دقيقة). واصل في البطاقات والألعاب!</span>
+                  </div>
+                )}
+
+                {errorBanner && online && !parentalLimitReached && (
+                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3 py-2 flex items-center justify-between gap-2 text-xs font-bold text-rose-800 dark:text-rose-200">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{errorBanner}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setErrorBanner(null)}
+                      className="text-rose-600 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Speech Queue Playback Bar */}
+                {queueState.status !== 'idle' && (
+                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-800 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Volume2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span className="font-extrabold text-emerald-900 dark:text-emerald-100 truncate tabular-nums">
+                        جملة {queueState.currentIndex + 1}/{queueState.sentences.length}
+                      </span>
+                      <span className="hidden sm:inline text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 text-emerald-700 dark:text-emerald-300">
+                        {queueState.usingCloudTts ? 'صوت فرح الذكي' : 'صوت الجهاز'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          queueState.status === 'playing' ? speechQueue.pause() : speechQueue.resume()
+                        }
+                        aria-label={queueState.status === 'playing' ? 'إيقاف مؤقت' : 'استئناف'}
+                        className="w-7 h-7 rounded-lg bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700 flex items-center justify-center text-emerald-700 dark:text-emerald-300"
+                      >
+                        {queueState.status === 'playing' ? (
+                          <Pause className="w-3.5 h-3.5" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => speechQueue.repeatCurrent()}
+                        aria-label="إعادة الجملة"
+                        title="إعادة الجملة"
+                        className="w-7 h-7 rounded-lg bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700 flex items-center justify-center text-emerald-700 dark:text-emerald-300"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => speechQueue.skipNext()}
+                        aria-label="الجملة التالية"
+                        title="الجملة التالية"
+                        className="w-7 h-7 rounded-lg bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700 flex items-center justify-center text-emerald-700 dark:text-emerald-300"
+                      >
+                        <SkipForward className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next =
+                            assistantPrefs.speechRate >= 1.1
+                              ? 0.85
+                              : Number((assistantPrefs.speechRate + 0.1).toFixed(2));
+                          updateAssistantPrefs({ speechRate: next });
+                          speechQueue.updateRate(next);
+                        }}
+                        className="px-2 h-7 rounded-lg bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700 text-[11px] font-extrabold tabular-nums text-emerald-800 dark:text-emerald-200"
+                      >
+                        {assistantPrefs.speechRate.toFixed(2)}x
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => speechQueue.stop()}
+                        aria-label="إيقاف القراءة"
+                        className="w-7 h-7 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 flex items-center justify-center"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Scrollable Chat Container ONLY */}
+                <div
+                  ref={chatScrollRef}
+                  className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3"
+                >
+                  {messages.length === 0 && (
+                    <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700 p-4 space-y-3">
+                      <div className="flex items-start gap-2.5">
+                        <img
+                          src={farahMascotImg}
+                          alt="فرح"
+                          referrerPolicy="no-referrer"
+                          className="w-9 h-9 rounded-xl object-cover shrink-0"
+                        />
+                        <div className="text-xs sm:text-sm text-slate-800 dark:text-slate-100 leading-relaxed">
+                          <p className="font-extrabold text-emerald-700 dark:text-emerald-300 mb-1">
+                            {safeFirstName ? `مرحباً يا ${safeFirstName}! أنا فرح.` : 'مرحباً! أنا فرح، معلمتك الذكية.'}
+                          </p>
+                          <p>
+                            {lesson
+                              ? `أساعدك الآن في درس «${lesson.title}» اعتماداً على كتابك المدرسي. اسألني أي سؤال أو اختر طريقة مراجعة سريعاً:`
+                              : 'افتح أي درس أو اطلب مني تحليل أخطائك أو شرح فكرة في منهاجك.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={!online || streaming || parentalLimitReached}
+                          onClick={() =>
+                            void runStreamTask(
+                              'اشرح لي هذه الفكرة بطريقة أبسط وبمثال من الحياة اليومية الجزائرية.',
+                              'simplify',
+                              'chat',
+                              true
+                            )
+                          }
+                          className="px-3 py-1.5 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 text-xs font-extrabold disabled:opacity-45"
+                        >
+                          اشرح أبسط بمثال جزائري
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!online || streaming || parentalLimitReached || !lesson}
+                          onClick={() => {
+                            setMode('oral_quiz');
+                            void handleAskOralQuestion();
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-sky-100 dark:bg-sky-950/60 text-sky-900 dark:text-sky-200 text-xs font-extrabold disabled:opacity-45"
+                        >
+                          اختبرني شفهياً
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!online || streaming || parentalLimitReached}
+                          onClick={() =>
+                            void runStreamTask(
+                              'أنشئ لي ملخصاً سريعاً مع حيلة حفظ ذكية وبطاقتي مراجعة من هذا الدرس.',
+                              'artifacts',
+                              'study_artifacts',
+                              true
+                            )
+                          }
+                          className="px-3 py-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-200 text-xs font-extrabold disabled:opacity-45"
+                        >
+                          لخّص وحيلة حفظ
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!online || streaming || parentalLimitReached}
+                          onClick={() => {
+                            setMode('rapid_review');
+                            void runStreamTask(
+                              'قدّم لي مراجعة صوتية مركزة قبل الامتحان لأهم نقاط هذا الدرس في دقيقتين.',
+                              'rapid_review',
+                              'rapid_review',
+                              true
+                            );
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-indigo-100 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200 text-xs font-extrabold disabled:opacity-45"
+                        >
+                          مراجعة دقيقتين للامتحان
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {messages.map((m) => {
+                    const isUser = m.role === 'user';
+                    const isSpeakingThis =
+                      queueState.activeMessageId === m.id && queueState.status !== 'idle';
+
+                    return (
+                      <div
+                        key={m.id}
+                        className={`flex ${isUser ? 'justify-start' : 'justify-end'}`}
+                      >
+                        <div
+                          className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed space-y-2 ${
+                            isUser
+                              ? 'bg-emerald-600 text-white rounded-tr-sm font-semibold'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-tl-sm border border-slate-200/80 dark:border-slate-700'
+                          }`}
+                        >
+                          {m.content ? (
+                            <div className="whitespace-pre-line">
+                              <MathText text={m.content} />
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1.5 text-slate-500">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>فرح تفكر...</span>
+                            </div>
+                          )}
+
+                          {/* Structured Oral Quiz / Feynman Evaluation */}
+                          {m.oralEval && (
+                            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-3 space-y-2 text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1 font-extrabold text-emerald-700 dark:text-emerald-300">
+                                  <Award className="w-4 h-4" />
+                                  التقييم
+                                </span>
+                                <span className="px-2 py-0.5 rounded-lg bg-emerald-600 text-white font-extrabold tabular-nums">
+                                  {m.oralEval.score}/10
+                                </span>
+                              </div>
+                              {m.oralEval.whatWasRight.length > 0 && (
+                                <div className="space-y-1 text-emerald-800 dark:text-emerald-200">
+                                  <p className="font-extrabold">ما أصبت فيه:</p>
+                                  {m.oralEval.whatWasRight.map((item, idx) => (
+                                    <p key={idx} className="flex items-start gap-1">
+                                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                      <span>{item}</span>
+                                    </p>
+                                  ))}
+                                </div>
+                              )}
+                              {m.oralEval.whatToFix.length > 0 && (
+                                <div className="space-y-1 text-amber-800 dark:text-amber-200">
+                                  <p className="font-extrabold">نقاط للتحسين:</p>
+                                  {m.oralEval.whatToFix.map((item, idx) => (
+                                    <p key={idx} className="flex items-start gap-1">
+                                      <Lightbulb className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                      <span>{item}</span>
+                                    </p>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Structured Mistake Analysis & Mini Study Plan */}
+                          {m.mistakePlan && (
+                            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-3 space-y-2.5 text-xs">
+                              {m.mistakePlan.studyPlan.length > 0 && (
+                                <div className="space-y-1">
+                                  <p className="font-extrabold text-sky-700 dark:text-sky-300">
+                                    خطة المراجعة السريعة:
+                                  </p>
+                                  {m.mistakePlan.studyPlan.map((step, i) => (
+                                    <p key={i} className="font-semibold">
+                                      {i + 1}. {step}
+                                    </p>
+                                  ))}
+                                </div>
+                              )}
+                              {m.mistakePlan.focusedExercises.length > 0 && (
+                                <div className="space-y-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                                  <p className="font-extrabold text-emerald-700 dark:text-emerald-300">
+                                    تمارين مركزة:
+                                  </p>
+                                  {m.mistakePlan.focusedExercises.map((ex, i) => {
+                                    const exKey = `${m.id}_${i}`;
+                                    const shown = Boolean(revealedExerciseAnswers[exKey]);
+                                    return (
+                                      <div
+                                        key={exKey}
+                                        className="rounded-lg bg-slate-50 dark:bg-slate-800 p-2 space-y-1"
+                                      >
+                                        <p className="font-bold">{ex.question}</p>
+                                        {ex.hint && (
+                                          <p className="text-[11px] text-slate-500">تلميح: {ex.hint}</p>
+                                        )}
+                                        {shown && (
+                                          <p className="text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300">
+                                            الحل: {ex.answer}
+                                          </p>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setRevealedExerciseAnswers((p) => ({
+                                              ...p,
+                                              [exKey]: !shown,
+                                            }))
+                                          }
+                                          className="text-[11px] font-extrabold text-sky-600 dark:text-sky-400"
+                                        >
+                                          {shown ? 'إخفاء الحل' : 'أظهر الحل'}
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              {m.mistakePlan.encouragement && (
+                                <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                                  {m.mistakePlan.encouragement}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Play/Stop Audio Button on Assistant Message */}
+                          {!isUser && m.content && (
+                            <div className="flex items-center justify-end gap-2 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  isSpeakingThis
+                                    ? speechQueue.stop()
+                                    : speakTextWithFarah(m.content, m.id)
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+                              >
+                                {isSpeakingThis ? (
+                                  <>
+                                    <Square className="w-2.5 h-2.5 fill-current" />
+                                    <span>إيقاف</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="w-3 h-3" />
+                                    <span>استمع</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Contextual Mode Action Bar */}
+                {mode !== 'chat' && (
+                  <div className="shrink-0 px-3 py-2 bg-slate-50 dark:bg-slate-800/50 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2">
+                    {mode === 'oral_quiz' && (
+                      <button
+                        type="button"
+                        disabled={!online || streaming || parentalLimitReached || !lesson}
+                        onClick={() => void handleAskOralQuestion()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 text-white text-xs font-extrabold disabled:opacity-45"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                        <span>{activeOralQuestion ? 'سؤال شفهي آخر' : 'اطرحي سؤالاً شفهياً'}</span>
+                      </button>
+                    )}
+
+                    {mode === 'feynman' && (
+                      <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                        <BookOpen className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>اشرح فكرة الدرس بكلماتك بالصوت أو الكتابة وستقيّم فرح فهمك فوراً.</span>
+                      </span>
+                    )}
+
+                    {mode === 'mistakes' && (
+                      <button
+                        type="button"
+                        disabled={!online || streaming || parentalLimitReached}
+                        onClick={() => void handleAnalyzeMistakes()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-extrabold disabled:opacity-45"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>حلّلي أخطائي ({mistakes.length})</span>
+                      </button>
+                    )}
+
+                    {mode === 'rapid_review' && (
+                      <button
+                        type="button"
+                        disabled={!online || streaming || parentalLimitReached}
+                        onClick={() =>
+                          void runStreamTask(
+                            'اقرئي لي مراجعة صوتية مركزة وسريعة لأهم نقاط هذا الدرس قبل الامتحان (خلال دقيقتين).',
+                            'rapid_review',
+                            'rapid_review',
+                            true
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 text-white text-xs font-extrabold disabled:opacity-45"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>ابدأ المراجعة السريعة بالصوت</span>
+                      </button>
+                    )}
+
+                    {mode === 'study_artifacts' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!online || streaming || parentalLimitReached}
+                          onClick={() =>
+                            void runStreamTask('أنشئ لي ملخصاً مركزاً لهذا الدرس في نقاط واضحة.', 'artifacts', 'study_artifacts', true)
+                          }
+                          className="px-2.5 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-extrabold disabled:opacity-45"
+                        >
+                          أنشئ ملخصاً
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!online || streaming || parentalLimitReached}
+                          onClick={() =>
+                            void runStreamTask('ابتكري لي حيلة حفظ ذكية وممتعة لهذا الدرس.', 'artifacts', 'study_artifacts', true)
+                          }
+                          className="px-2.5 py-1.5 rounded-xl bg-amber-600 text-white text-[11px] font-extrabold disabled:opacity-45"
+                        >
+                          حيلة حفظ
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!online || streaming || parentalLimitReached}
+                          onClick={() =>
+                            void runStreamTask('أنشئي 3 بطاقات سؤال وجواب قصيرة للمراجعة من هذا الدرس.', 'artifacts', 'study_artifacts', false)
+                          }
+                          className="px-2.5 py-1.5 rounded-xl bg-sky-600 text-white text-[11px] font-extrabold disabled:opacity-45"
+                        >
+                          3 بطاقات سريعة
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* Live Interim Speech Pill */}
+                {(listening || transcribing || interimText) && (
+                  <div className="shrink-0 mx-3 mb-1 px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 text-xs font-bold text-sky-900 dark:text-sky-100 flex items-center gap-2">
+                    <Mic className="w-3.5 h-3.5 text-rose-500 animate-pulse shrink-0" />
+                    <span className="truncate">
+                      {transcribing
+                        ? 'جارٍ تحويل كلامك إلى نص...'
+                        : interimText || 'أستمع إليك الآن، تحدّث بوضوح...'}
+                    </span>
+                  </div>
+                )}
+
+                {/* Fixed Bottom Input Bar */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSubmitStudentInput(inputText);
+                  }}
+                  className="shrink-0 p-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-2"
+                >
+                  <button
+                    type="button"
+                    disabled={!assistantPrefs.micEnabled || !online || parentalLimitReached}
+                    onClick={() => handleMicPress(mode === 'oral_quiz' || mode === 'feynman')}
+                    aria-label={listening ? 'إيقاف الميكروفون' : 'تحدّث بالميكروفون'}
+                    className={`relative w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 transition-all disabled:opacity-40 ${
+                      listening
+                        ? 'bg-rose-600 text-white shadow-lg ring-4 ring-rose-300/60 animate-pulse'
+                        : 'bg-gradient-to-br from-emerald-500 to-sky-600 text-white shadow-md hover:opacity-95'
+                    }`}
+                  >
+                    {assistantPrefs.micEnabled ? (
+                      <Mic className="w-5 h-5" />
+                    ) : (
+                      <MicOff className="w-5 h-5" />
+                    )}
+                  </button>
+
+                  <input
+                    type="text"
+                    value={inputText}
+                    disabled={parentalLimitReached}
+                    onChange={(e) => setInputText(e.target.value)}
+                    placeholder={
+                      mode === 'oral_quiz'
+                        ? 'اكتب أو قل إجابتك الشفهية...'
+                        : mode === 'feynman'
+                          ? 'اشرح الفكرة بكلماتك...'
+                          : 'اسأل فرح عن هذا الدرس...'
+                    }
+                    className="flex-1 min-w-0 h-12 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                  />
+
+                  <button
+                    type="submit"
+                    disabled={!inputText.trim() || streaming || !online || parentalLimitReached}
+                    aria-label="إرسال"
+                    className="w-12 h-12 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shrink-0 disabled:opacity-40 transition-colors"
+                  >
+                    {streaming ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Send className="w-5 h-5" />
+                    )}
+                  </button>
+                </form>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* =====================================================================
+       * Fullscreen Voice Conversation Mode
+       * ===================================================================*/}
+      <AnimatePresence>
+        {voiceModeOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            dir="rtl"
+            className="fixed inset-0 z-[55] bg-gradient-to-b from-slate-950 via-emerald-950 to-slate-950 text-white flex flex-col justify-between p-4 sm:p-6"
+            style={{
+              paddingTop: 'max(1rem, env(safe-area-inset-top))',
+              paddingBottom: 'max(1.25rem, env(safe-area-inset-bottom))',
+            }}
+          >
+            {/* Top Voice Mode Header */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-emerald-300">محادثة صوتية مع فرح</p>
+                <p className="text-sm font-bold text-white/90 truncate">
+                  {lesson ? lesson.title : 'مراجعة عامة'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVoiceModeOpen(false);
+                    setIsOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold min-h-[38px]"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>النافذة النصية</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    speechInputService.stopListening();
+                    speechQueue.stop();
+                    setVoiceModeOpen(false);
+                    setIsOpen(false);
+                  }}
+                  aria-label="إغلاق الوضع الصوتي"
+                  className="w-10 h-10 rounded-xl bg-white/10 hover:bg-rose-500/30 flex items-center justify-center"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Center Animated Farah Portrait + Live Transcript */}
+            <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-5 py-4">
+              <div className="relative flex items-center justify-center">
+                {voiceState === 'listening' && (
+                  <span className="absolute w-44 h-44 rounded-full bg-rose-500/25 animate-ping" />
+                )}
+                {voiceState === 'speaking' && (
+                  <span className="absolute w-44 h-44 rounded-full bg-emerald-400/25 animate-pulse" />
+                )}
+                <div
+                  className={`relative w-36 h-36 rounded-full p-1 bg-gradient-to-br ${
+                    voiceState === 'listening'
+                      ? 'from-rose-400 via-amber-400 to-rose-500'
+                      : voiceState === 'speaking'
+                        ? 'from-emerald-400 via-sky-400 to-amber-300'
+                        : 'from-emerald-500 to-sky-600'
+                  } shadow-2xl`}
+                >
+                  <img
+                    src={farahMascotImg}
+                    alt="فرح"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full rounded-full object-cover border-4 border-slate-950"
+                  />
+                </div>
+              </div>
+
+              <div className="text-center space-y-1">
+                <p className="text-sm font-extrabold text-emerald-300">
+                  {voiceState === 'listening'
+                    ? transcribing
+                      ? 'أُفرّغ كلامك الآن...'
+                      : 'فرح تستمع إليك...'
+                    : voiceState === 'thinking'
+                      ? 'فرح تفكّر في الإجابة...'
+                      : voiceState === 'speaking'
+                        ? 'فرح تتكلّم الآن'
+                        : safeFirstName
+                          ? `اضغط الميكروفون وتحدّث يا ${safeFirstName}`
+                          : 'اضغط الميكروفون وتحدّث'}
+                </p>
+                {!online && (
+                  <p className="text-xs text-amber-300 font-bold">
+                    أنت بدون إنترنت — أعد الاتصال لمتابعة المحادثة الصوتية.
+                  </p>
+                )}
+                {parentalLimitReached && (
+                  <p className="text-xs text-rose-300 font-bold">
+                    انتهى وقت وضع الأهل لليوم.
+                  </p>
+                )}
+              </div>
+
+              {/* Live Transcript & Latest Streamed Text */}
+              <div className="w-full max-w-lg max-h-[30dvh] overflow-y-auto rounded-2xl bg-white/10 border border-white/15 p-4 text-sm leading-relaxed text-center space-y-2">
+                {interimText && (
+                  <p className="text-sky-200 font-bold">«{interimText}»</p>
+                )}
+                {lastAssistantMsg?.content ? (
+                  <div className="text-white/95 whitespace-pre-line">
+                    <MathText text={lastAssistantMsg.content} />
+                  </div>
+                ) : (
+                  <p className="text-white/70 text-xs">
+                    اسأل فرح عن أي نقطة في الدرس، أو اضغط «اختبرني شفهياً» بالأسفل.
+                  </p>
+                )}
+              </div>
+
+              {/* Voice Playback Controls in Fullscreen */}
+              {queueState.status !== 'idle' && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      queueState.status === 'playing' ? speechQueue.pause() : speechQueue.resume()
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/15 text-xs font-extrabold"
+                  >
+                    {queueState.status === 'playing' ? (
+                      <Pause className="w-4 h-4" />
+                    ) : (
+                      <Play className="w-4 h-4" />
+                    )}
+                    <span>{queueState.status === 'playing' ? 'إيقاف مؤقت' : 'استئناف'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => speechQueue.skipNext()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/15 text-xs font-extrabold"
+                  >
+                    <SkipForward className="w-4 h-4" />
+                    <span>تخطي</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => speechQueue.stop()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-500/35 text-xs font-extrabold"
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <span>إيقاف</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Bottom Controls */}
+            <div className="flex items-center justify-center gap-5 pt-2">
+              <button
+                type="button"
+                disabled={!online || streaming || parentalLimitReached || !lesson}
+                onClick={() => {
+                  setMode('oral_quiz');
+                  void handleAskOralQuestion();
+                }}
+                className="px-4 py-3 rounded-2xl bg-white/12 hover:bg-white/20 text-xs font-extrabold disabled:opacity-40"
+              >
+                اختبرني شفهياً
+              </button>
+
+              <button
+                type="button"
+                disabled={!assistantPrefs.micEnabled || !online || parentalLimitReached}
+                onClick={() => handleMicPress(true)}
+                aria-label={listening ? 'إيقاف الاستماع' : 'ابدأ التحدث'}
+                className={`w-20 h-20 rounded-full flex items-center justify-center shadow-2xl transition-transform active:scale-95 disabled:opacity-40 ${
+                  listening
+                    ? 'bg-rose-600 ring-8 ring-rose-400/40 animate-pulse'
+                    : 'bg-gradient-to-br from-emerald-400 to-sky-500 text-slate-950'
+                }`}
+              >
+                <Mic className="w-9 h-9" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceModeOpen(false);
+                  setIsOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl bg-white/12 hover:bg-white/20 text-xs font-extrabold"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>الكتابة</span>
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* =====================================================================
+       * Pre-Permission Microphone Rationale Dialog (Privacy & Child Friendly)
+       * ===================================================================*/}
+      <AnimatePresence>
+        {showMicConsent && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            dir="rtl"
+            className="fixed inset-0 z-[65] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setShowMicConsent(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.94, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.94, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                  <Mic className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="font-display text-base font-extrabold text-slate-900 dark:text-white">
+                    إذن استخدام الميكروفون
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    للتحدّث مع فرح بالصوت
+                  </p>
+                </div>
+              </div>
+
+              <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                تحتاج فرح إلى الميكروفون فقط لسماع سؤالك أو إجابتك الشفهية وتحويلها إلى نص.
+                لا يتم حفظ أي تسجيل صوتي على الجهاز أو في الخادم، ويمكنك دائماً التبديل إلى الكتابة.
+              </p>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowMicConsent(false)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-extrabold text-slate-700 dark:text-slate-200 min-h-[40px]"
+                >
+                  متابعة بالكتابة فقط
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    speechInputService.markMicConsentAccepted();
+                    setShowMicConsent(false);
+                    actuallyStartMic(pendingMicVoiceMode);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold min-h-[40px]"
+                >
+                  السماح بالميكروفون
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </>
+  );
+};
