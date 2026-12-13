@@ -3,7 +3,13 @@ import {
   AlertCircle,
   Bot,
   Check,
+  CheckCircle2,
+  Eye,
+  EyeOff,
   GraduationCap,
+  KeyRound,
+  Loader2,
+  Lock,
   Mic,
   Moon,
   Pencil,
@@ -27,14 +33,27 @@ import {
   getLevelLabel,
   getStreamLabel,
 } from '../data/curriculumCatalog';
+import {
+  AI_PROVIDER_CATALOG,
+  clearUserApiKey,
+  getActiveApiKeySync,
+  getProviderCatalogEntry,
+  hydrateUserApiKey,
+  maskApiKey,
+  saveUserApiKey,
+  validateCustomBaseUrl,
+} from '../services/aiKeyVault';
+import { testConfiguredAiConnection } from '../services/aiService';
 import { type UnifiedVoiceInfo, voiceService } from '../services/voiceService';
 import {
   type FontScale,
+  useAiConfig,
   useAppStore,
   useAssistantPrefs,
   useVoicePrefs,
 } from '../store/useAppStore';
 import type {
+  AiProviderId,
   EducationLevel,
   HighSchoolStream,
   StudentProfile,
@@ -80,11 +99,13 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
     toggleSplashSound,
     updateVoicePrefs,
     updateAssistantPrefs,
+    updateAiConfig,
     assistantUsageToday,
     clearAllFarahChats,
   } = useAppStore();
   const voicePrefs = useVoicePrefs();
   const assistantPrefs = useAssistantPrefs();
+  const aiConfig = useAiConfig();
 
   const [level, setLevel] = useState<EducationLevel>(activeProfile.level);
   const [grade, setGrade] = useState<number>(activeProfile.grade);
@@ -96,6 +117,20 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   const [recheckingVoice, setRecheckingVoice] = useState(false);
   const [chatsClearedToast, setChatsClearedToast] = useState(false);
 
+  // BYOK AI Provider & API Key state
+  const [aiProviderDraft, setAiProviderDraft] = useState<AiProviderId>(aiConfig.provider);
+  const [aiModelDraft, setAiModelDraft] = useState(aiConfig.model);
+  const [customBaseUrlDraft, setCustomBaseUrlDraft] = useState(aiConfig.customBaseUrl);
+  const [persistKeyDraft, setPersistKeyDraft] = useState(aiConfig.persistKeyOnDevice);
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [savedMaskedKey, setSavedMaskedKey] = useState('');
+  const [showKeyText, setShowKeyText] = useState(false);
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [aiStatusFeedback, setAiStatusFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   useEffect(() => {
     if (isOpen) {
       setLevel(activeProfile.level);
@@ -103,7 +138,21 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
       setStream(activeProfile.stream ?? 'se');
       setLevelSavedToast(false);
 
+      setAiProviderDraft(aiConfig.provider);
+      setAiModelDraft(aiConfig.model);
+      setCustomBaseUrlDraft(aiConfig.customBaseUrl);
+      setPersistKeyDraft(aiConfig.persistKeyOnDevice);
+      setApiKeyDraft('');
+      setShowKeyText(false);
+      setAiStatusFeedback(null);
+
       let active = true;
+      void hydrateUserApiKey().then((loaded) => {
+        if (!active) return;
+        const current = loaded || getActiveApiKeySync();
+        setSavedMaskedKey(current ? maskApiKey(current) : '');
+      });
+
       void voiceService.checkArabicVoiceAvailable(false).then((ok) => {
         if (!active) return;
         setHasArabicSupport(ok);
@@ -121,7 +170,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
         unsub();
       };
     }
-  }, [isOpen, activeProfile]);
+  }, [isOpen, activeProfile, aiConfig.provider, aiConfig.model, aiConfig.customBaseUrl, aiConfig.persistKeyOnDevice]);
 
   if (!isOpen) return null;
 
@@ -818,6 +867,387 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 </div>
               </div>
             )}
+          </section>
+
+          {/* 3c. AI Provider & Personal API Key (BYOK) */}
+          <section className="space-y-3.5 pt-4 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="flex items-center gap-2 text-sm font-extrabold text-slate-900 dark:text-white">
+                <KeyRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <span>الذكاء الاصطناعي ومفتاح API</span>
+              </h3>
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                {getProviderCatalogEntry(aiConfig.provider).name}
+                {aiConfig.provider !== 'app_server' ? ` · ${aiConfig.model}` : ''}
+              </span>
+            </div>
+
+            {(() => {
+              const selectedCatalog = getProviderCatalogEntry(aiProviderDraft);
+              const isPresetModel = selectedCatalog.models.some((m) => m.id === aiModelDraft);
+
+              const handleSelectProvider = (nextProvider: AiProviderId) => {
+                const entry = getProviderCatalogEntry(nextProvider);
+                setAiProviderDraft(nextProvider);
+                setAiModelDraft(entry.models[0]?.id ?? '');
+                setAiStatusFeedback(null);
+                if (nextProvider === 'app_server') {
+                  updateAiConfig({
+                    provider: 'app_server',
+                    model: entry.models[0]?.id ?? 'gemini-4-hydrogen',
+                  });
+                }
+              };
+
+              const handleSaveAiSettings = async () => {
+                setAiStatusFeedback(null);
+                if (aiProviderDraft === 'app_server') {
+                  updateAiConfig({
+                    provider: 'app_server',
+                    model: 'gemini-4-hydrogen',
+                    customBaseUrl: '',
+                    persistKeyOnDevice: persistKeyDraft,
+                  });
+                  setAiStatusFeedback({
+                    type: 'success',
+                    text: 'تم تفعيل الخادم الافتراضي للتطبيق.',
+                  });
+                  return;
+                }
+
+                if (aiProviderDraft === 'custom_openai') {
+                  const urlCheck = validateCustomBaseUrl(customBaseUrlDraft);
+                  if (!urlCheck.ok) {
+                    setAiStatusFeedback({
+                      type: 'error',
+                      text: urlCheck.error || 'رابط المزود غير صالح.',
+                    });
+                    return;
+                  }
+                }
+
+                const cleanModel = aiModelDraft.trim() || selectedCatalog.models[0]?.id || '';
+                if (!cleanModel) {
+                  setAiStatusFeedback({
+                    type: 'error',
+                    text: 'يرجى اختيار أو كتابة اسم النموذج.',
+                  });
+                  return;
+                }
+
+                const keyToUse = apiKeyDraft.trim() || getActiveApiKeySync().trim();
+                if (!keyToUse) {
+                  setAiStatusFeedback({
+                    type: 'error',
+                    text: 'يرجى إدخال مفتاح API الخاص بك أولاً.',
+                  });
+                  return;
+                }
+
+                const { savedToDisk } = await saveUserApiKey(keyToUse, persistKeyDraft);
+                updateAiConfig({
+                  provider: aiProviderDraft,
+                  model: cleanModel,
+                  customBaseUrl: customBaseUrlDraft.trim().replace(/\/+$/, ''),
+                  persistKeyOnDevice: persistKeyDraft,
+                });
+                setSavedMaskedKey(maskApiKey(keyToUse));
+                setApiKeyDraft('');
+                setShowKeyText(false);
+                setAiStatusFeedback({
+                  type: 'success',
+                  text: savedToDisk
+                    ? `تم حفظ المفتاح مشفراً على جهازك وتفعيل ${selectedCatalog.name} (${cleanModel}).`
+                    : `تم تفعيل ${selectedCatalog.name} (${cleanModel}) لهذه الجلسة فقط دون حفظ المفتاح على القرص.`,
+                });
+              };
+
+              const handleTestAiConnection = async () => {
+                setAiStatusFeedback(null);
+                setTestingConnection(true);
+                try {
+                  const keyToTest = apiKeyDraft.trim() || getActiveApiKeySync().trim();
+                  const result = await testConfiguredAiConnection({
+                    provider: aiProviderDraft,
+                    model: aiModelDraft.trim() || selectedCatalog.models[0]?.id || '',
+                    apiKey: keyToTest,
+                    customBaseUrl: customBaseUrlDraft,
+                  });
+                  if (result.ok) {
+                    setAiStatusFeedback({
+                      type: 'success',
+                      text: `الاتصال ناجح ومستعد للعمل (${result.latencyMs ?? 0} مللي ثانية).`,
+                    });
+                  } else {
+                    setAiStatusFeedback({
+                      type: 'error',
+                      text: result.error || 'تعذر الاتصال بالمزود.',
+                    });
+                  }
+                } finally {
+                  setTestingConnection(false);
+                }
+              };
+
+              const handleDeleteSavedKey = () => {
+                clearUserApiKey();
+                setApiKeyDraft('');
+                setSavedMaskedKey('');
+                updateAiConfig({
+                  provider: 'app_server',
+                  model: 'gemini-4-hydrogen',
+                });
+                setAiProviderDraft('app_server');
+                setAiModelDraft('gemini-4-hydrogen');
+                setAiStatusFeedback({
+                  type: 'success',
+                  text: 'تم مسح المفتاح نهائياً من الجهاز والعودة إلى الخادم الافتراضي.',
+                });
+              };
+
+              return (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 space-y-3.5">
+                  {/* Provider Picker */}
+                  <div className="space-y-1.5">
+                    <span className="block text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      اختر مزود الذكاء الاصطناعي
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {AI_PROVIDER_CATALOG.map((prov) => {
+                        const active = aiProviderDraft === prov.id;
+                        return (
+                          <button
+                            key={prov.id}
+                            type="button"
+                            onClick={() => handleSelectProvider(prov.id)}
+                            className={`text-right px-3 py-2.5 rounded-xl border transition-colors min-h-[44px] flex items-center justify-between gap-2 ${
+                              active
+                                ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-100'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                            }`}
+                          >
+                            <span className="text-xs font-extrabold truncate">{prov.name}</span>
+                            {active && <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed pt-0.5">
+                      {selectedCatalog.subtitle}
+                    </p>
+                  </div>
+
+                  {/* Provider Details when BYOK selected */}
+                  {selectedCatalog.requiresKey && (
+                    <div className="space-y-3 pt-1">
+                      {/* Free Model Selector */}
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="ai-model-select"
+                          className="block text-[11px] font-bold text-slate-600 dark:text-slate-300"
+                        >
+                          النموذج المجاني المختار
+                        </label>
+                        {selectedCatalog.id !== 'custom_openai' && (
+                          <select
+                            id="ai-model-select"
+                            value={isPresetModel ? aiModelDraft : '__custom__'}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val !== '__custom__') {
+                                setAiModelDraft(val);
+                              } else {
+                                setAiModelDraft('');
+                              }
+                            }}
+                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-xs font-semibold min-h-[42px]"
+                          >
+                            {selectedCatalog.models.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label}
+                              </option>
+                            ))}
+                            <option value="__custom__">إدخال اسم نموذج آخر يدوياً...</option>
+                          </select>
+                        )}
+
+                        {(selectedCatalog.id === 'custom_openai' || !isPresetModel) && (
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={aiModelDraft}
+                            onChange={(e) => setAiModelDraft(e.target.value)}
+                            placeholder="مثال: llama-3.3-70b-versatile"
+                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono text-left min-h-[40px]"
+                          />
+                        )}
+                      </div>
+
+                      {/* Custom OpenAI-compatible Base URL */}
+                      {selectedCatalog.id === 'custom_openai' && (
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="ai-custom-url"
+                            className="block text-[11px] font-bold text-slate-600 dark:text-slate-300"
+                          >
+                            رابط المزود (HTTPS Base URL)
+                          </label>
+                          <input
+                            id="ai-custom-url"
+                            type="url"
+                            dir="ltr"
+                            value={customBaseUrlDraft}
+                            onChange={(e) => setCustomBaseUrlDraft(e.target.value)}
+                            placeholder="https://api.example.com/v1"
+                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono text-left min-h-[40px]"
+                          />
+                        </div>
+                      )}
+
+                      {/* API Key Input */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="ai-api-key-input"
+                            className="text-[11px] font-bold text-slate-600 dark:text-slate-300"
+                          >
+                            مفتاح API الشخصي
+                          </label>
+                          {savedMaskedKey && (
+                            <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 font-mono" dir="ltr">
+                              المحفوظ: {savedMaskedKey}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <input
+                            id="ai-api-key-input"
+                            type={showKeyText ? 'text' : 'password'}
+                            dir="ltr"
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={apiKeyDraft}
+                            onChange={(e) => setApiKeyDraft(e.target.value)}
+                            placeholder={
+                              savedMaskedKey
+                                ? 'أدخل مفتاحاً جديداً للاستبدال أو اتركه فارغاً'
+                                : selectedCatalog.keyPlaceholder
+                            }
+                            className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono text-left min-h-[44px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowKeyText((v) => !v)}
+                            aria-label={showKeyText ? 'إخفاء المفتاح' : 'إظهار المفتاح'}
+                            className="w-11 h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0"
+                          >
+                            {showKeyText ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {selectedCatalog.keyHint}
+                        </p>
+                      </div>
+
+                      {/* Encrypted Persistence Toggle */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPersistKeyDraft(true)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-bold min-h-[36px] ${
+                            persistKeyDraft
+                              ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          <Lock className="w-3.5 h-3.5" />
+                          <span>حفظ مشفّر على هذا الجهاز</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setPersistKeyDraft(false)}
+                          className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold min-h-[36px] ${
+                            !persistKeyDraft
+                              ? 'border-amber-600 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          لهذه الجلسة فقط (في الذاكرة)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Actions: Save / Test / Clear */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {selectedCatalog.requiresKey && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveAiSettings()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold min-h-[42px]"
+                      >
+                        <Check className="w-4 h-4" />
+                        <span>حفظ وتفعيل</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={testingConnection}
+                      onClick={() => void handleTestAiConnection()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 text-xs font-extrabold hover:bg-slate-100 dark:hover:bg-slate-800 min-h-[42px] disabled:opacity-50"
+                    >
+                      {testingConnection ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>اختبار الاتصال</span>
+                    </button>
+
+                    {(savedMaskedKey || apiKeyDraft) && (
+                      <button
+                        type="button"
+                        onClick={handleDeleteSavedKey}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 text-xs font-extrabold min-h-[42px]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>مسح المفتاح</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Connection / Save Feedback */}
+                  {aiStatusFeedback && (
+                    <div
+                      className={`rounded-xl border p-2.5 flex items-start gap-2 text-xs font-bold ${
+                        aiStatusFeedback.type === 'success'
+                          ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                          : 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+                      }`}
+                    >
+                      {aiStatusFeedback.type === 'success' ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      )}
+                      <span className="leading-relaxed">{aiStatusFeedback.text}</span>
+                    </div>
+                  )}
+
+                  {/* Honest Security Notice */}
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed flex items-start gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>
+                      يُحفظ المفتاح مشفراً على جهازك فقط (AES-GCM) ولا يُرسل إلى أي طرف ثالث سوى المزود الذي اخترته. ننصح باستخدام مفاتيح مجانية بدون بطاقة بنكية.
+                    </span>
+                  </p>
+                </div>
+              );
+            })()}
           </section>
 
           {/* 4. App & Display Settings */}

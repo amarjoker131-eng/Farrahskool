@@ -4,6 +4,7 @@ import {
   TextToSpeech,
   type SpeechSynthesisVoice as CapSpeechVoice,
 } from '@capacitor-community/text-to-speech';
+import { fetchFarahCloudTts } from './aiService';
 import { playGameSound } from './gameSound';
 import { getEncouragementPhrase, type PhraseCategory } from './phrases';
 import type { StudentProfile, VoicePreferences } from '../types/curriculum';
@@ -455,19 +456,12 @@ async function tryPlayCloudTts(
   if (!dataUrl) {
     try {
       const controller = new AbortController();
-      const fetchTimer = window.setTimeout(() => controller.abort(), 3200);
-      const res = await fetch('/api/ai/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-        signal: controller.signal,
-      });
+      const fetchTimer = window.setTimeout(() => controller.abort(), 3500);
+      const fetched = await fetchFarahCloudTts(text, controller.signal);
       window.clearTimeout(fetchTimer);
 
-      if (!res.ok) return false;
-      const json = (await res.json()) as { audioBase64?: string; mimeType?: string };
-      if (!json.audioBase64) return false;
-      dataUrl = `data:${json.mimeType || 'audio/wav'};base64,${json.audioBase64}`;
+      if (!fetched) return false;
+      dataUrl = fetched;
 
       if (cloudAudioCache.size >= CLOUD_CACHE_MAX) {
         const oldest = cloudAudioCache.keys().next().value;

@@ -19,6 +19,7 @@ import { MemoryGamesPage } from './pages/MemoryGamesPage';
 import { OnboardingPage } from './pages/OnboardingPage';
 import { PomodoroPage, SmartMistakeReviewPage } from './pages/PomodoroAndTools';
 import { ProgressDashboard } from './pages/ProgressDashboard';
+import { hydrateUserApiKey } from './services/aiKeyVault';
 import { voiceService } from './services/voiceService';
 import { useActiveProfile, useActiveProgress, useAppStore, useVoicePrefs } from './store/useAppStore';
 import type { CurriculumLesson, CurriculumSubject } from './types/curriculum';
@@ -63,9 +64,10 @@ export default function App() {
 
   const greetedProfileRef = useRef<string | null>(null);
 
-  // Attach first-gesture audio/speech unlock for mobile Chrome/iOS Safari
+  // Attach first-gesture audio/speech unlock and hydrate encrypted API key vault into memory
   useEffect(() => {
     voiceService.attachGlobalSpeechUnlock();
+    void hydrateUserApiKey();
   }, []);
 
   const handleSplashFinish = useCallback(() => {

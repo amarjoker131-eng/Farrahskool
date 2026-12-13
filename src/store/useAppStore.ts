@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type {
+  AiProviderConfig,
   AssistantPreferences,
   AssistantUsageToday,
   CurriculumLesson,
@@ -36,6 +37,13 @@ export const DEFAULT_ASSISTANT_PREFS: AssistantPreferences = {
   shareFirstNameWithAi: true,
   parentalModeEnabled: false,
   parentalDailyMinutesLimit: 20,
+};
+
+export const DEFAULT_AI_CONFIG: AiProviderConfig = {
+  provider: 'app_server',
+  model: 'gemini-4-hydrogen',
+  customBaseUrl: '',
+  persistKeyOnDevice: true,
 };
 
 export type FontScale = 0.95 | 1 | 1.12 | 1.24;
@@ -97,6 +105,7 @@ interface AppStoreState {
   voicePrefs: VoicePreferences;
   assistantPrefs: AssistantPreferences;
   assistantUsageToday: AssistantUsageToday;
+  aiConfig: AiProviderConfig;
   farahChatsByKey: Record<string, FarahChatMessage[]>;
   pomodoroFocusRunning: boolean;
 
@@ -115,6 +124,7 @@ interface AppStoreState {
   markAppOpened: () => void;
   updateVoicePrefs: (patch: Partial<VoicePreferences>) => void;
   updateAssistantPrefs: (patch: Partial<AssistantPreferences>) => void;
+  updateAiConfig: (patch: Partial<AiProviderConfig>) => void;
   addAssistantUsageSeconds: (seconds: number) => void;
   appendFarahMessage: (chatKey: string, msg: FarahChatMessage) => void;
   updateFarahMessage: (chatKey: string, msgId: string, patch: Partial<FarahChatMessage>) => void;
@@ -180,6 +190,7 @@ export const useAppStore = create<AppStoreState>()(
       voicePrefs: { ...DEFAULT_VOICE_PREFS },
       assistantPrefs: { ...DEFAULT_ASSISTANT_PREFS },
       assistantUsageToday: { date: new Date().toISOString().slice(0, 10), seconds: 0 },
+      aiConfig: { ...DEFAULT_AI_CONFIG },
       farahChatsByKey: {},
       pomodoroFocusRunning: false,
 
@@ -244,6 +255,14 @@ export const useAppStore = create<AppStoreState>()(
           assistantPrefs: {
             ...DEFAULT_ASSISTANT_PREFS,
             ...(s.assistantPrefs ?? {}),
+            ...patch,
+          },
+        })),
+      updateAiConfig: (patch) =>
+        set((s) => ({
+          aiConfig: {
+            ...DEFAULT_AI_CONFIG,
+            ...(s.aiConfig ?? {}),
             ...patch,
           },
         })),
@@ -693,6 +712,11 @@ export function useVoicePrefs(): VoicePreferences {
 export function useAssistantPrefs(): AssistantPreferences {
   const prefs = useAppStore((s) => s.assistantPrefs);
   return { ...DEFAULT_ASSISTANT_PREFS, ...(prefs ?? {}) };
+}
+
+export function useAiConfig(): AiProviderConfig {
+  const cfg = useAppStore((s) => s.aiConfig);
+  return { ...DEFAULT_AI_CONFIG, ...(cfg ?? {}) };
 }
 
 export function useActiveProfile(): StudentProfile | null {

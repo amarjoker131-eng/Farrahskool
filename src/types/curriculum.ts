@@ -335,4 +335,24 @@ export interface AssistantUsageToday {
   seconds: number;
 }
 
+export type AiProviderId =
+  | 'app_server'
+  | 'google_gemini'
+  | 'groq'
+  | 'openrouter'
+  | 'custom_openai';
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+  freeTier: boolean;
+  note?: string;
+}
+
+export interface AiProviderConfig {
+  provider: AiProviderId;
+  model: string;
+  customBaseUrl: string;
+  persistKeyOnDevice: boolean;
+}
 
