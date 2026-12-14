@@ -586,14 +586,42 @@ const extraSubjectTemplates: CurriculumSubject[] = [
 export const curriculumLevels = catalogData.levels;
 export const curriculumStreams = catalogData.streams;
 
+function normalizeLessonArrays(lesson: CurriculumLesson): CurriculumLesson {
+  return {
+    ...lesson,
+    objectives: Array.isArray(lesson.objectives) ? lesson.objectives : [],
+    summary: Array.isArray(lesson.summary) ? lesson.summary : [],
+    explanation: {
+      intro: lesson.explanation?.intro ?? '',
+      sections: Array.isArray(lesson.explanation?.sections) ? lesson.explanation.sections : [],
+    },
+    mindMap: lesson.mindMap?.children
+      ? lesson.mindMap
+      : { id: lesson.mindMap?.id || 'root', label: lesson.mindMap?.label || lesson.title, children: [] },
+    timeline: Array.isArray(lesson.timeline) ? lesson.timeline : [],
+    keyTerms: Array.isArray(lesson.keyTerms) ? lesson.keyTerms : [],
+    flashcards: Array.isArray(lesson.flashcards) ? lesson.flashcards : [],
+    mnemonics: Array.isArray(lesson.mnemonics) ? lesson.mnemonics : [],
+    quiz: Array.isArray(lesson.quiz) ? lesson.quiz : [],
+    exercises: Array.isArray(lesson.exercises) ? lesson.exercises : [],
+    commonMistakes: Array.isArray(lesson.commonMistakes) ? lesson.commonMistakes : [],
+    mapExercise: lesson.mapExercise
+      ? {
+          ...lesson.mapExercise,
+          regions: Array.isArray(lesson.mapExercise.regions) ? lesson.mapExercise.regions : [],
+        }
+      : null,
+  };
+}
+
 export function getAllSubjects(): CurriculumSubject[] {
   return [...structuredHistoryGeoSubjects, ...catalogData.subjects, ...extraSubjectTemplates].map(
     (subj) => ({
       ...subj,
       lessonsByTerm: {
-        1: subj.lessonsByTerm?.[1] ?? [],
-        2: subj.lessonsByTerm?.[2] ?? [],
-        3: subj.lessonsByTerm?.[3] ?? [],
+        1: (subj.lessonsByTerm?.[1] ?? []).map(normalizeLessonArrays),
+        2: (subj.lessonsByTerm?.[2] ?? []).map(normalizeLessonArrays),
+        3: (subj.lessonsByTerm?.[3] ?? []).map(normalizeLessonArrays),
       },
     })
   );
@@ -629,10 +657,10 @@ export function resolveLessonWithCache(
   lesson: CurriculumLesson,
   aiCache: Record<string, CurriculumLesson>
 ): CurriculumLesson {
-  if (aiCache[lesson.id]) {
-    return aiCache[lesson.id];
+  if (aiCache?.[lesson.id]) {
+    return normalizeLessonArrays(aiCache[lesson.id]);
   }
-  return lesson;
+  return normalizeLessonArrays(lesson);
 }
 
 export function getAllLessonsForStudent(

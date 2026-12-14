@@ -1,16 +1,23 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Brain,
+  Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Gamepad2,
   HelpCircle,
+  Info,
   Layers,
   MapPin,
   PenLine,
-  Sparkles,
+  Search,
+  Shuffle,
+  Star,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { getAllSubjects, getSubjectsForStudent } from '../data/curriculumCatalog';
 import { useActiveProgress, useAppStore } from '../store/useAppStore';
@@ -81,6 +88,28 @@ const GAME_ORDER: MemoryGameType[] = [
   'speed_tf',
 ];
 
+const FILTER_COLLAPSE_STORAGE_KEY = 'farah-games-filter-collapsed-v1';
+
+const SUBJECT_CHIPS: Array<{ id: HgcSubjectCategory; label: string }> = [
+  { id: 'all', label: 'الكل' },
+  { id: 'history', label: 'تاريخ' },
+  { id: 'geography', label: 'جغرافيا' },
+  { id: 'civic', label: 'مدنية' },
+];
+
+const TERM_CHIPS: Array<{ id: TermNumber | 'all'; label: string }> = [
+  { id: 'all', label: 'الكل' },
+  { id: 1, label: '1' },
+  { id: 2, label: '2' },
+  { id: 3, label: '3' },
+];
+
+const DIFFICULTY_CHIPS: Array<{ id: GameDifficulty; label: string }> = [
+  { id: 'easy', label: 'سهل' },
+  { id: 'medium', label: 'متوسط' },
+  { id: 'hard', label: 'صعب' },
+];
+
 function getGameIcon(gameType: MemoryGameType) {
   switch (gameType) {
     case 'timeline_order':
@@ -98,6 +127,69 @@ function getGameIcon(gameType: MemoryGameType) {
   }
 }
 
+interface GameColorTheme {
+  card: string;
+  iconBox: string;
+  subjectText: string;
+}
+
+function getGameTheme(gameType: MemoryGameType, categoryFilter: HgcSubjectCategory): GameColorTheme {
+  // History = gold/amber, Geography = emerald/sky, Civic = teal
+  let subjectKind: 'history' | 'geography' | 'civic' | 'mixed' = 'mixed';
+  if (gameType === 'timeline_order') {
+    subjectKind = 'history';
+  } else if (gameType === 'map_challenge') {
+    subjectKind = 'geography';
+  } else if (gameType === 'who_am_i') {
+    subjectKind = categoryFilter === 'history' ? 'history' : 'civic';
+  } else if (categoryFilter !== 'all') {
+    subjectKind = categoryFilter;
+  }
+
+  if (subjectKind === 'history') {
+    return {
+      card: 'border-amber-200/90 dark:border-amber-800/70 bg-gradient-to-br from-amber-50/80 to-white dark:from-amber-950/30 dark:to-slate-900',
+      iconBox: 'bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300',
+      subjectText: 'text-amber-700 dark:text-amber-400',
+    };
+  }
+  if (subjectKind === 'geography') {
+    return {
+      card: 'border-emerald-200/90 dark:border-emerald-800/70 bg-gradient-to-br from-emerald-50/80 to-white dark:from-emerald-950/30 dark:to-slate-900',
+      iconBox: 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300',
+      subjectText: 'text-emerald-700 dark:text-emerald-400',
+    };
+  }
+  if (subjectKind === 'civic') {
+    return {
+      card: 'border-teal-200/90 dark:border-teal-800/70 bg-gradient-to-br from-teal-50/80 to-white dark:from-teal-950/30 dark:to-slate-900',
+      iconBox: 'bg-teal-100 dark:bg-teal-900/60 text-teal-700 dark:text-teal-300',
+      subjectText: 'text-teal-700 dark:text-teal-400',
+    };
+  }
+
+  // Distinct calm educational accents for general cross-subject games when filter = 'all'
+  if (gameType === 'memory_match') {
+    return {
+      card: 'border-sky-200/90 dark:border-sky-800/70 bg-gradient-to-br from-sky-50/80 to-white dark:from-sky-950/30 dark:to-slate-900',
+      iconBox: 'bg-sky-100 dark:bg-sky-900/60 text-sky-700 dark:text-sky-300',
+      subjectText: 'text-sky-700 dark:text-sky-400',
+    };
+  }
+  if (gameType === 'fill_blank') {
+    return {
+      card: 'border-amber-200/80 dark:border-amber-800/70 bg-gradient-to-br from-amber-50/60 to-white dark:from-amber-950/25 dark:to-slate-900',
+      iconBox: 'bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300',
+      subjectText: 'text-amber-700 dark:text-amber-400',
+    };
+  }
+  return {
+    card: 'border-teal-200/80 dark:border-teal-800/70 bg-gradient-to-br from-teal-50/70 to-white dark:from-teal-950/25 dark:to-slate-900',
+    iconBox: 'bg-teal-100 dark:bg-teal-900/60 text-teal-700 dark:text-teal-300',
+    subjectText: 'text-teal-700 dark:text-teal-400',
+  };
+}
+
 export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
   profile,
   onPlayingChange,
@@ -107,7 +199,6 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
   const recordGameRound = useAppStore((s) => s.recordGameRound);
   const resolveGameMissedItem = useAppStore((s) => s.resolveGameMissedItem);
 
-  // Determine whether the student's current grade already has rich H/G/C textbook JSON lessons
   const studentSubjects = useMemo(
     () => getSubjectsForStudent(profile.level, profile.grade, profile.stream),
     [profile.level, profile.grade, profile.stream]
@@ -127,11 +218,31 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
   );
   const [category, setCategory] = useState<HgcSubjectCategory>('all');
   const [term, setTerm] = useState<TermNumber | 'all'>('all');
-  const [selectedLessonId, setSelectedLessonId] = useState<string>('all');
+  const [selectedLessonIds, setSelectedLessonIds] = useState<string[]>([]);
   const [difficulty, setDifficulty] = useState<GameDifficulty>('medium');
   const [muted, setMuted] = useState(false);
   const [screen, setScreen] = useState<ScreenState>({ view: 'MENU' });
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Filter collapse (persisted) + scroll auto-fold sticky chip
+  const [filterCollapsed, setFilterCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(FILTER_COLLAPSE_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [scrolledPastFilter, setScrolledPastFilter] = useState(false);
+
+  // Bottom sheets
+  const [lessonSheetOpen, setLessonSheetOpen] = useState(false);
+  const [lessonSearchQuery, setLessonSearchQuery] = useState('');
+  const [draftLessonIds, setDraftLessonIds] = useState<string[]>([]);
+  const [sourceSheetOpen, setSourceSheetOpen] = useState(false);
+  const [goalSheetGameId, setGoalSheetGameId] = useState<MemoryGameType | null>(null);
+
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
 
   const isFullscreenStage =
     screen.view === 'PLAYING' || (screen.view === 'SMART_REVIEW' && screen.items.length > 0);
@@ -143,10 +254,61 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     };
   }, [isFullscreenStage, onPlayingChange]);
 
+  // Persist manual collapse preference
+  useEffect(() => {
+    try {
+      localStorage.setItem(FILTER_COLLAPSE_STORAGE_KEY, filterCollapsed ? '1' : '0');
+    } catch {
+      // Ignore
+    }
+  }, [filterCollapsed]);
+
+  // Track scroll position to pin the compact sticky summary chip once scrolled past filter panel
+  useEffect(() => {
+    if (screen.view !== 'MENU') {
+      setScrolledPastFilter(false);
+      return;
+    }
+    const handleScroll = () => {
+      setScrolledPastFilter(window.scrollY > 145);
+    };
+    handleScroll();
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, [screen.view]);
+
+  // Suppress floating Farah FAB while any bottom sheet is open, and shift FAB slightly above bottom CTA bar
+  const anySheetOpen = lessonSheetOpen || sourceSheetOpen || goalSheetGameId !== null;
+  useEffect(() => {
+    if (!anySheetOpen) return;
+    window.dispatchEvent(new CustomEvent('farah-fab:suppress', { detail: true }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('farah-fab:suppress', { detail: false }));
+    };
+  }, [anySheetOpen]);
+
+  useEffect(() => {
+    if (screen.view !== 'MENU') return;
+    window.dispatchEvent(new CustomEvent('farah-fab:avoid-bottom', { detail: true }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('farah-fab:avoid-bottom', { detail: false }));
+    };
+  }, [screen.view]);
+
   const activeSubjects = useMemo(() => {
     const base = scope === 'student' ? studentSubjects : getAllSubjects();
     return base.filter((s) => classifyHgcSubject(s) !== null);
   }, [scope, studentSubjects]);
+
+  // Total documented count for Source sheet subtitle
+  const allDocumentedCount = useMemo(
+    () =>
+      collectHgcLessons({
+        subjects: getAllSubjects().filter((s) => classifyHgcSubject(s) !== null),
+        aiCache: aiGeneratedLessons,
+      }).length,
+    [aiGeneratedLessons]
+  );
 
   // All lessons in the active scope (for plausible distractors / word bank pools)
   const poolLessons = useMemo(
@@ -170,26 +332,19 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     [activeSubjects, aiGeneratedLessons, category, term]
   );
 
-  // Final filtered lessons (including optional single lesson selection)
-  const filteredLessons = useMemo(
-    () =>
-      collectHgcLessons({
-        subjects: activeSubjects,
-        aiCache: aiGeneratedLessons,
-        category,
-        term,
-        lessonId: selectedLessonId,
-      }),
-    [activeSubjects, aiGeneratedLessons, category, term, selectedLessonId]
-  );
+  // Final filtered lessons (supporting empty = all, or multi-select lesson IDs)
+  const filteredLessons = useMemo(() => {
+    if (selectedLessonIds.length === 0) return termCategoryLessons;
+    const picked = new Set(selectedLessonIds);
+    const matching = termCategoryLessons.filter((e) => picked.has(e.lesson.id));
+    return matching.length > 0 ? matching : termCategoryLessons;
+  }, [termCategoryLessons, selectedLessonIds]);
 
-  // Status note if Civic education or another subject is empty / "يحتاج مراجعة"
   const civicStatusNote = useMemo(() => {
     const civicSubj = activeSubjects.find((s) => classifyHgcSubject(s) === 'civic');
     return civicSubj?.descriptionNote;
   }, [activeSubjects]);
 
-  // Missed items for Smart Review
   const allMissedItems = useMemo(
     () =>
       Object.values(progress.gameMissedItems ?? {}).sort(
@@ -198,14 +353,13 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     [progress.gameMissedItems]
   );
 
-  // Check availability count per game for the current filters
   const availability = useMemo(() => {
     const timelineCount = filteredLessons.reduce(
       (sum, e) => sum + (e.lesson.timeline?.length ?? 0),
       0
     );
     const orderQuizCount = filteredLessons.reduce(
-      (sum, e) => sum + e.lesson.quiz.filter((q) => q.type === 'order').length,
+      (sum, e) => sum + (e.lesson.quiz ?? []).filter((q) => q.type === 'order').length,
       0
     );
     const whoCount = filteredLessons.reduce(
@@ -213,21 +367,21 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
       0
     );
     const mapCount = filteredLessons.filter(
-      (e) => e.lesson.mapExercise && e.lesson.mapExercise.regions.length > 0
+      (e) => (e.lesson.mapExercise?.regions?.length ?? 0) > 0
     ).length;
     const matchCount = filteredLessons.reduce(
       (sum, e) =>
         sum +
         (e.lesson.timeline?.length ?? 0) +
         (e.lesson.keyTerms?.length ?? 0) +
-        e.lesson.flashcards.length +
-        e.lesson.quiz.filter((q) => q.type === 'match').length,
+        (e.lesson.flashcards?.length ?? 0) +
+        (e.lesson.quiz ?? []).filter((q) => q.type === 'match').length,
       0
     );
     const fillCount = filteredLessons.reduce(
       (sum, e) =>
         sum +
-        e.lesson.quiz.filter((q) => q.type === 'fill').length +
+        (e.lesson.quiz ?? []).filter((q) => q.type === 'fill').length +
         (e.lesson.keyTerms?.length ?? 0) +
         (e.lesson.timeline?.length ?? 0),
       0
@@ -235,7 +389,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     const tfCount = filteredLessons.reduce(
       (sum, e) =>
         sum +
-        e.lesson.quiz.filter((q) => q.type === 'tf').length +
+        (e.lesson.quiz ?? []).filter((q) => q.type === 'tf').length +
         (e.lesson.timeline?.length ?? 0) +
         (e.lesson.keyTerms?.length ?? 0),
       0
@@ -250,6 +404,21 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
       speed_tf: tfCount >= 1,
     } satisfies Record<MemoryGameType, boolean>;
   }, [filteredLessons, poolLessons.length]);
+
+  const orderedGames = useMemo(() => {
+    const ready: MemoryGameType[] = [];
+    const notReady: MemoryGameType[] = [];
+    for (const id of GAME_ORDER) {
+      if (availability[id]) ready.push(id);
+      else notReady.push(id);
+    }
+    return [...ready, ...notReady];
+  }, [availability]);
+
+  const readyGames = useMemo(
+    () => GAME_ORDER.filter((id) => availability[id]),
+    [availability]
+  );
 
   const launchGame = (gameType: MemoryGameType) => {
     setNotice(null);
@@ -301,7 +470,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
         setNotice(
           category !== 'geography' && category !== 'all'
             ? 'لعبة «خريطة التحدي» تعتمد على الخرائط الجغرافية التفاعلية. اختر مادة الجغرافيا أو الكل.'
-            : 'هذا الدرس لا يتضمن خريطة تفاعلية في الكتاب المدرسي؛ اختر «جميع دروس الفلتر» أو درساً جغرافياً آخر.'
+            : 'هذا الدرس لا يتضمن خريطة تفاعلية في الكتاب المدرسي؛ اختر «جميع الدروس» أو درساً جغرافياً آخر.'
         );
         return;
       }
@@ -320,7 +489,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
         setNotice(
           category === 'civic'
             ? civicStatusNote ?? 'لا تتوفر دروس تربية مدنية مضافة في ملف JSON حالياً (يحتاج مراجعة).'
-            : 'الدرس المختار لا يحتوي على أزواج كافية؛ جرّب اختيار الفصل كاملاً أو «جميع دروس الفلتر».'
+            : 'الدرس المختار لا يحتوي على أزواج كافية؛ جرّب اختيار الفصل كاملاً أو «جميع الدروس».'
         );
         return;
       }
@@ -369,6 +538,15 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
         payload: { kind: 'speed_tf', data: qs },
       });
     }
+  };
+
+  const handleLaunchRandomGame = () => {
+    if (readyGames.length === 0) {
+      setNotice('لا توجد لعبة جاهزة في هذا الفلتر. جرّب اختيار «الكل» للمادة أو الفصل.');
+      return;
+    }
+    const randomPick = readyGames[Math.floor(Math.random() * readyGames.length)];
+    launchGame(randomPick);
   };
 
   const handleGameFinish = (outcome: GameRoundOutcome) => {
@@ -420,7 +598,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
   };
 
   // ============================================================
-  // Render Active Game / Summary / Smart Review
+  // Active Game / Summary / Smart Review Screens
   // ============================================================
   if (screen.view === 'PLAYING') {
     const exitToMenu = () => {
@@ -540,138 +718,217 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     );
   }
 
+  // Derived labels for compact buttons & sticky summary chip
+  const subjectLabel = SUBJECT_CHIPS.find((s) => s.id === category)?.label ?? 'الكل';
+  const termLabel = term === 'all' ? 'الكل' : `ف${term}`;
+  const difficultyLabel = DIFFICULTY_CHIPS.find((d) => d.id === difficulty)?.label ?? 'متوسط';
+  const summaryChipText = `${subjectLabel} · ${termLabel} · ${difficultyLabel}`;
+
+  const lessonButtonLabel =
+    selectedLessonIds.length === 0
+      ? `الدرس: جميع الدروس (${termCategoryLessons.length})`
+      : selectedLessonIds.length === 1
+        ? `الدرس: ${
+            termCategoryLessons.find((l) => l.lesson.id === selectedLessonIds[0])?.lesson.title ??
+            'درس محدد'
+          }`
+        : `الدرس: ${selectedLessonIds.length} دروس محددة`;
+
+  const sourceButtonLabel = scope === 'student' ? 'المصدر: مستواي' : 'المصدر: الموثقة';
+
+  const openLessonPicker = () => {
+    setDraftLessonIds(selectedLessonIds);
+    setLessonSearchQuery('');
+    setLessonSheetOpen(true);
+  };
+
+  const searchedLessons = termCategoryLessons.filter((entry) => {
+    const q = lessonSearchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      entry.lesson.title.toLowerCase().includes(q) ||
+      entry.subject.name.toLowerCase().includes(q)
+    );
+  });
+
+  const handleCardPointerDown = (gameId: MemoryGameType) => {
+    longPressTriggeredRef.current = false;
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+    }
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      setGoalSheetGameId(gameId);
+    }, 520);
+  };
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
   // ============================================================
-  // MENU HUB VIEW
+  // COMPACT MOBILE-FIRST MENU HUB VIEW
   // ============================================================
   return (
-    <div className="space-y-6">
-      {/* Header Banner */}
-      <section className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-5">
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-2.5">
-            <Gamepad2 className="w-6 h-6 text-emerald-600" />
-            <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
-              ألعاب الذاكرة
-            </h1>
+    <div className="space-y-3 pb-16">
+      {/* Pinned Sticky Summary Chip Bar when Filter Panel is collapsed or scrolled out of view */}
+      {(filterCollapsed || scrolledPastFilter) && (
+        <div className="sticky top-14 z-20 -mx-3 sm:mx-0 px-3 sm:px-0 py-1.5 bg-slate-50/95 dark:bg-slate-950/95 backdrop-blur-md">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 shadow-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setFilterCollapsed(false);
+                if (scrolledPastFilter) {
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }
+              }}
+              className="flex items-center gap-2 min-w-0 flex-1 text-right min-h-[34px]"
+            >
+              <Gamepad2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                {summaryChipText}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            </button>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums">
+                {filteredLessons.length} درس
+              </span>
+              <button
+                type="button"
+                onClick={() => setMuted((m) => !m)}
+                aria-label={muted ? 'تشغيل الصوت' : 'كتم الصوت'}
+                className="w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-600 dark:text-slate-300"
+              >
+                {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+              </button>
+            </div>
           </div>
-          <p className="text-sm text-slate-600 dark:text-slate-300 max-w-2xl leading-relaxed">
-            استرجاع نشط وتكرار متباعد يُولّد تلقائياً من محتوى دروس الكتاب المدرسي (التاريخ، الجغرافيا، والتربية المدنية) دون أي معلومات خارجية.
-          </p>
         </div>
+      )}
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setScreen({ view: 'SMART_REVIEW', items: allMissedItems })}
-            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold min-h-[44px] tabular-nums ${
-              allMissedItems.length > 0
-                ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Brain className="w-4 h-4" />
-            <span>المراجعة الذكية للأخطاء ({allMissedItems.length})</span>
-          </button>
+      {/* Compact Top Filter Panel (<= 200px height when expanded, all rows visible together) */}
+      {!filterCollapsed && (
+        <section
+          aria-label="خيارات الألعاب"
+          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2.5 space-y-2 shadow-xs"
+        >
+          {/* Compact Top Strip: Title + Quick Review + Mute + Fold Arrow */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Gamepad2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <h1 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                ألعاب الذاكرة
+              </h1>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => setMuted((m) => !m)}
-            aria-label={muted ? 'تشغيل الصوت' : 'كتم الصوت'}
-            className="w-11 h-11 rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-          </button>
-        </div>
-      </section>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setScreen({ view: 'SMART_REVIEW', items: allMissedItems })}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold min-h-[30px] tabular-nums ${
+                  allMissedItems.length > 0
+                    ? 'bg-amber-600 text-white hover:bg-amber-700'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Brain className="w-3.5 h-3.5" />
+                <span>أخطاء ({allMissedItems.length})</span>
+              </button>
 
-      {/* Filters & Difficulty Control Panel */}
-      <section className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Subject Filter */}
-          <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">
-              المادة الدراسية
-            </label>
-            <select
-              value={category}
-              onChange={(e) => {
-                setCategory(e.target.value as HgcSubjectCategory);
-                setSelectedLessonId('all');
-                setNotice(null);
-              }}
-              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-sm font-semibold min-h-[44px]"
-            >
-              <option value="all">كل المواد (التاريخ + الجغرافيا + المدنية)</option>
-              <option value="history">التاريخ</option>
-              <option value="geography">الجغرافيا</option>
-              <option value="civic">التربية المدنية</option>
-            </select>
+              <button
+                type="button"
+                onClick={() => setMuted((m) => !m)}
+                aria-label={muted ? 'تشغيل الصوت' : 'كتم الصوت'}
+                className="w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFilterCollapsed(true)}
+                aria-label="طي لوحة الاختيارات"
+                title="طي لوحة الاختيارات"
+                className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:bg-slate-200 dark:hover:bg-slate-700"
+              >
+                <ChevronUp className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
-          {/* Term Filter */}
-          <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">
-              الفصل الدراسي
-            </label>
-            <select
-              value={term}
-              onChange={(e) => {
-                const v = e.target.value;
-                setTerm(v === 'all' ? 'all' : (Number(v) as TermNumber));
-                setSelectedLessonId('all');
-                setNotice(null);
-              }}
-              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-sm font-semibold min-h-[44px]"
-            >
-              <option value="all">كل الفصول (1 + 2 + 3)</option>
-              <option value="1">الفصل الأول</option>
-              <option value="2">الفصل الثاني</option>
-              <option value="3">الفصل الثالث</option>
-            </select>
+          {/* Row 1: Subject horizontal scrollable chips */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            {SUBJECT_CHIPS.map((item) => {
+              const active = category === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setCategory(item.id);
+                    setSelectedLessonIds([]);
+                    setNotice(null);
+                  }}
+                  className={`px-3 h-8 rounded-xl text-xs font-extrabold whitespace-nowrap shrink-0 transition-colors ${
+                    active
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
 
-          {/* Lesson Filter */}
-          <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">
-              الدرس المستهدف
-            </label>
-            <select
-              value={selectedLessonId}
-              onChange={(e) => {
-                setSelectedLessonId(e.target.value);
-                setNotice(null);
-              }}
-              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-sm font-semibold min-h-[44px]"
-            >
-              <option value="all">جميع دروس الفلتر ({termCategoryLessons.length} درس)</option>
-              {termCategoryLessons.map((entry) => (
-                <option key={entry.lesson.id} value={entry.lesson.id}>
-                  {entry.lesson.title}
-                </option>
-              ))}
-            </select>
-          </div>
+          {/* Row 2: Term chips + Row 3: Difficulty segmented inline on wider screens, stacked tightly on mobile */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {/* Row 2: Term chips */}
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
+                الفصل:
+              </span>
+              <div className="flex items-center gap-1 flex-1">
+                {TERM_CHIPS.map((tChip) => {
+                  const active = term === tChip.id;
+                  return (
+                    <button
+                      key={String(tChip.id)}
+                      type="button"
+                      onClick={() => {
+                        setTerm(tChip.id);
+                        setSelectedLessonIds([]);
+                        setNotice(null);
+                      }}
+                      className={`flex-1 h-7 rounded-lg text-xs font-extrabold transition-colors tabular-nums ${
+                        active
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {tChip.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-          {/* Difficulty Selector */}
-          <div className="space-y-1.5">
-            <span className="block text-xs font-bold text-slate-500 dark:text-slate-400">
-              مستوى الصعوبة
-            </span>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 min-h-[44px]">
-              {(
-                [
-                  { id: 'easy', label: 'سهل' },
-                  { id: 'medium', label: 'متوسط' },
-                  { id: 'hard', label: 'صعب' },
-                ] as const
-              ).map((lvl) => (
+            {/* Row 3: Difficulty segmented bar */}
+            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-slate-100 dark:bg-slate-800 h-8">
+              {DIFFICULTY_CHIPS.map((lvl) => (
                 <button
                   key={lvl.id}
                   type="button"
                   onClick={() => setDifficulty(lvl.id)}
-                  className={`rounded-lg text-xs font-bold transition-colors ${
+                  className={`rounded-lg text-xs font-extrabold transition-colors ${
                     difficulty === lvl.id
-                      ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-sm'
+                      ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
@@ -680,145 +937,510 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
               ))}
             </div>
           </div>
-        </div>
 
-        {/* Scope toggle if student is in a grade without full H/G/C textbook JSON yet */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-bold text-slate-500 dark:text-slate-400">مصدر الدروس:</span>
-            {studentHasRichHgc && (
-              <button
-                type="button"
-                onClick={() => {
-                  setScope('student');
-                  setSelectedLessonId('all');
-                }}
-                className={`px-3 py-1.5 rounded-lg font-bold min-h-[34px] ${
-                  scope === 'student'
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                دروس مستواي
-              </button>
-            )}
+          {/* Row 4: Lesson Bottom Sheet trigger + Source Bottom Sheet trigger on a single line */}
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => {
-                setScope('all_documented');
-                setSelectedLessonId('all');
-              }}
-              className={`px-3 py-1.5 rounded-lg font-bold min-h-[34px] ${
-                scope === 'all_documented'
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
+              onClick={openLessonPicker}
+              className="flex-[1.35] min-w-0 h-8 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 flex items-center justify-between gap-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-100 hover:border-emerald-400"
             >
-              جميع الدروس الموثقة المتوفرة ({poolLessons.length})
+              <span className="truncate">{lessonButtonLabel}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSourceSheetOpen(true)}
+              className="flex-1 min-w-0 h-8 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 flex items-center justify-between gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-emerald-400"
+            >
+              <span className="truncate">{sourceButtonLabel}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             </button>
           </div>
 
-          <p className="text-slate-500 dark:text-slate-400 tabular-nums">
-            جولات منجزة: <strong>{progress.gamesCompleted ?? 0}</strong> · دروس جاهزة في الفلتر:{' '}
-            <strong>{filteredLessons.length}</strong>
+          {/* Compact 12px summary line */}
+          <p className="text-[12px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums leading-none pt-0.5">
+            {filteredLessons.length} درساً جاهزاً · {progress.gamesCompleted ?? 0} جولات منجزة
           </p>
+        </section>
+      )}
+
+      {/* Honest Status Note for Civic Education or Empty Filter */}
+      {category === 'civic' && filteredLessons.length === 0 && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="font-semibold">
+            {civicStatusNote ??
+              'مادة التربية المدنية لهذا المستوى: يحتاج مراجعة (لم يُضف محتوى دروسها بعد).'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setCategory('all')}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-[11px] font-bold hover:bg-amber-700"
+          >
+            عرض التاريخ والجغرافيا
+          </button>
         </div>
+      )}
 
-        {/* Honest Status Note for Civic Education or Empty Filter */}
-        {category === 'civic' && filteredLessons.length === 0 && (
-          <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 p-4 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
-            <span>
-              {civicStatusNote ??
-                'مادة التربية المدنية لهذا المستوى: يحتاج مراجعة (لم يُضف محتوى دروسها في ملف JSON بعد، وبمجرد إضافتها ستعمل جميع الألعاب عليها تلقائياً).'}
-            </span>
-            <button
-              type="button"
-              onClick={() => setCategory('all')}
-              className="px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 min-h-[38px]"
-            >
-              عرض التاريخ والجغرافيا
-            </button>
-          </div>
-        )}
-
-        {notice && (
-          <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 p-4 text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
-            <span>{notice}</span>
+      {notice && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 px-3 py-2.5 text-xs font-semibold text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>{notice}</span>
+          <div className="flex items-center gap-1.5">
             {category !== 'all' && (
               <button
                 type="button"
                 onClick={() => {
                   setCategory('all');
-                  setSelectedLessonId('all');
+                  setSelectedLessonIds([]);
                   setNotice(null);
                 }}
-                className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 min-h-[38px]"
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700"
               >
-                التبديل إلى كل المواد
+                كل المواد
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="إغلاق التنبيه"
+              className="p-1 text-amber-700 dark:text-amber-300"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
-        )}
-      </section>
+        </div>
+      )}
 
-      {/* 6 Memory Games Grid */}
-      <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {GAME_ORDER.map((gameId) => {
+      {/* Compact 2-Column Games Grid (Compatible first, direct tap-to-play) */}
+      <section className="grid grid-cols-2 lg:grid-cols-3 gap-3">
+        {orderedGames.map((gameId) => {
           const meta = MEMORY_GAME_META[gameId];
           const Icon = getGameIcon(gameId);
           const isReady = availability[gameId];
           const highScore = progress.gameHighScores?.[gameId] ?? 0;
+          const theme = getGameTheme(gameId, category);
 
           return (
             <article
               key={gameId}
-              className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col justify-between gap-5"
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                if (longPressTriggeredRef.current) {
+                  longPressTriggeredRef.current = false;
+                  return;
+                }
+                launchGame(gameId);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  launchGame(gameId);
+                }
+              }}
+              onPointerDown={() => handleCardPointerDown(gameId)}
+              onPointerUp={clearLongPress}
+              onPointerLeave={clearLongPress}
+              onPointerCancel={clearLongPress}
+              className={`group relative rounded-2xl border p-3.5 min-h-[156px] flex flex-col justify-between gap-2.5 text-right cursor-pointer select-none transition-all active:scale-[0.98] ${
+                theme.card
+              } ${
+                isReady
+                  ? 'hover:shadow-md hover:-translate-y-0.5'
+                  : 'opacity-55 saturate-50'
+              }`}
             >
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="w-11 h-11 rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
-                    <Icon className="w-5 h-5" />
-                  </div>
-                  {highScore > 0 && (
-                    <span className="text-xs font-bold text-amber-700 dark:text-amber-400 flex items-center gap-1 tabular-nums">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      أعلى نتيجة: {highScore}
+              {/* Top Row: Large Colored Icon + High Score/New + (i) Goal Button */}
+              <div className="flex items-start justify-between gap-1.5">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${theme.iconBox}`}
+                >
+                  <Icon className="w-5 h-5" />
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {highScore > 0 ? (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-100/90 dark:bg-amber-950/70 text-[10px] font-extrabold text-amber-800 dark:text-amber-300 tabular-nums">
+                      <Star className="w-2.5 h-2.5 fill-current" />
+                      {highScore}
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.5 rounded-md bg-white/80 dark:bg-slate-800 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60">
+                      جديدة
                     </span>
                   )}
-                </div>
 
-                <div>
-                  <h2 className="font-display text-lg font-extrabold text-slate-900 dark:text-white">
-                    {meta.title}
-                  </h2>
-                  <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                    {meta.recommendedSubject}
-                  </p>
-                  <p className="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
-                    {meta.subtitle}
-                  </p>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      clearLongPress();
+                      setGoalSheetGameId(gameId);
+                    }}
+                    aria-label={`الهدف التربوي للعبة ${meta.title}`}
+                    title="الهدف التربوي"
+                    className="w-7 h-7 rounded-lg bg-white/75 dark:bg-slate-800/80 text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white flex items-center justify-center border border-slate-200/70 dark:border-slate-700"
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-
-                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  الهدف: {meta.pedagogicalGoal}
-                </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => launchGame(gameId)}
-                className={`w-full py-3 px-4 rounded-xl text-sm font-bold transition-colors min-h-[46px] ${
-                  isReady
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                    : 'border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
-              >
-                {isReady ? 'ابدأ اللعب الآن' : 'تتطلب مادة أو درساً متوافقاً'}
-              </button>
+              {/* Card Title + Subject + 1-Line Subtitle */}
+              <div className="space-y-1 min-w-0">
+                <h2 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-snug line-clamp-2">
+                  {meta.title}
+                </h2>
+                <p className={`text-[11px] font-bold truncate ${theme.subjectText}`}>
+                  {meta.recommendedSubject}
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-1">
+                  {isReady ? meta.subtitle : 'اختر مادة أو درساً متوافقاً'}
+                </p>
+              </div>
             </article>
           );
         })}
       </section>
+
+      {/* Floating Sticky Quick Action Bar (Above Mobile Bottom Tab Bar) */}
+      <div className="fixed bottom-[70px] md:bottom-5 inset-x-3 md:inset-x-auto md:left-6 z-30 pointer-events-none flex justify-center md:justify-start">
+        <div className="pointer-events-auto inline-flex items-center gap-2 rounded-2xl p-1.5 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 shadow-lg">
+          <button
+            type="button"
+            onClick={handleLaunchRandomGame}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold min-h-[40px] shadow-xs"
+          >
+            <Shuffle className="w-4 h-4" />
+            <span>لعبة عشوائية</span>
+          </button>
+
+          {allMissedItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setScreen({ view: 'SMART_REVIEW', items: allMissedItems })}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 text-xs font-extrabold min-h-[40px] tabular-nums"
+            >
+              <Brain className="w-3.5 h-3.5" />
+              <span>مراجعة الأخطاء ({allMissedItems.length})</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* =====================================================================
+       * Bottom Sheet 1: Multi-Select Lesson Picker with Search
+       * ===================================================================*/}
+      {lessonSheetOpen && (
+        <div
+          dir="rtl"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="اختيار الدروس المستهدفة"
+          onClick={() => setLessonSheetOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-lg max-h-[82dvh] bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+              <div>
+                <h2 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                  اختيار الدروس المستهدفة
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {draftLessonIds.length === 0
+                    ? `جميع دروس الفلتر (${termCategoryLessons.length})`
+                    : `محدد: ${draftLessonIds.length} من ${termCategoryLessons.length}`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLessonSheetOpen(false)}
+                aria-label="إغلاق"
+                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-4 pt-3 pb-2 space-y-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={lessonSearchQuery}
+                  onChange={(e) => setLessonSearchQuery(e.target.value)}
+                  placeholder="ابحث باسم الدرس أو المادة..."
+                  className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pr-9 pl-3 text-xs font-semibold focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[11px] font-extrabold">
+                <button
+                  type="button"
+                  onClick={() => setDraftLessonIds([])}
+                  className={`px-2.5 py-1 rounded-lg ${
+                    draftLessonIds.length === 0
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  جميع الدروس ({termCategoryLessons.length})
+                </button>
+                {draftLessonIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setDraftLessonIds([])}
+                    className="text-rose-600 dark:text-rose-400"
+                  >
+                    إلغاء التحديد
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+              {searchedLessons.length === 0 ? (
+                <p className="text-center text-xs text-slate-500 py-8">
+                  لا توجد دروس مطابقة لبحثك.
+                </p>
+              ) : (
+                searchedLessons.map((entry) => {
+                  const checked = draftLessonIds.includes(entry.lesson.id);
+                  return (
+                    <button
+                      key={entry.lesson.id}
+                      type="button"
+                      onClick={() => {
+                        setDraftLessonIds((prev) =>
+                          prev.includes(entry.lesson.id)
+                            ? prev.filter((id) => id !== entry.lesson.id)
+                            : [...prev, entry.lesson.id]
+                        );
+                      }}
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-right min-h-[46px] transition-colors ${
+                        checked
+                          ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/40'
+                          : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {entry.lesson.title}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {entry.subject.name} · الفصل {entry.term}
+                        </p>
+                      </div>
+                      <span
+                        className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                          checked
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900'
+                        }`}
+                      >
+                        {checked && <Check className="w-3.5 h-3.5" />}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="p-3 border-t border-slate-100 dark:border-slate-800 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedLessonIds(draftLessonIds);
+                  setNotice(null);
+                  setLessonSheetOpen(false);
+                }}
+                className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-extrabold"
+              >
+                تطبيق الاختيار (
+                {draftLessonIds.length === 0
+                  ? `جميع الدروس: ${termCategoryLessons.length}`
+                  : `${draftLessonIds.length} درس`}
+                )
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+       * Bottom Sheet 2: Lesson Source Picker
+       * ===================================================================*/}
+      {sourceSheetOpen && (
+        <div
+          dir="rtl"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="اختيار مصدر الدروس"
+          onClick={() => setSourceSheetOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                مصدر الدروس للألعاب
+              </h2>
+              <button
+                type="button"
+                onClick={() => setSourceSheetOpen(false)}
+                aria-label="إغلاق"
+                className="w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {studentHasRichHgc && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScope('student');
+                    setSelectedLessonIds([]);
+                    setNotice(null);
+                    setSourceSheetOpen(false);
+                  }}
+                  className={`w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl border text-right min-h-[58px] ${
+                    scope === 'student'
+                      ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40'
+                      : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div>
+                    <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                      دروس مستواي الدراسي
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      محتوى السنة الدراسية الحالية فقط
+                    </p>
+                  </div>
+                  {scope === 'student' && <Check className="w-4 h-4 text-emerald-600 shrink-0" />}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setScope('all_documented');
+                  setSelectedLessonIds([]);
+                  setNotice(null);
+                  setSourceSheetOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl border text-right min-h-[58px] ${
+                  scope === 'all_documented'
+                    ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40'
+                    : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                }`}
+              >
+                <div>
+                  <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                    جميع الدروس الموثقة المتوفرة ({allDocumentedCount})
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    كل الدروس الموثقة من الكتاب المدرسي عبر المستويات
+                  </p>
+                </div>
+                {scope === 'all_documented' && (
+                  <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+       * Bottom Sheet 3: Educational Goal Details (via (i) icon or Long Press)
+       * ===================================================================*/}
+      {goalSheetGameId && (() => {
+        const meta = MEMORY_GAME_META[goalSheetGameId];
+        const Icon = getGameIcon(goalSheetGameId);
+        const theme = getGameTheme(goalSheetGameId, category);
+        const highScore = progress.gameHighScores?.[goalSheetGameId] ?? 0;
+
+        return (
+          <div
+            dir="rtl"
+            className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`معلومات لعبة ${meta.title}`}
+            onClick={() => setGoalSheetGameId(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${theme.iconBox}`}
+                  >
+                    <Icon className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-base font-extrabold text-slate-900 dark:text-white truncate">
+                      {meta.title}
+                    </h2>
+                    <p className={`text-xs font-bold ${theme.subjectText}`}>
+                      {meta.recommendedSubject}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGoalSheetGameId(null)}
+                  aria-label="إغلاق"
+                  className="w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                <p>{meta.subtitle}</p>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700 p-3">
+                  <p className="text-[11px] font-extrabold text-slate-500 dark:text-slate-400 mb-1">
+                    الهدف التربوي
+                  </p>
+                  <p className="font-bold text-slate-900 dark:text-white">
+                    {meta.pedagogicalGoal}
+                  </p>
+                </div>
+                {highScore > 0 && (
+                  <p className="text-xs font-extrabold text-amber-700 dark:text-amber-400 flex items-center gap-1 tabular-nums">
+                    <Star className="w-3.5 h-3.5 fill-current" />
+                    <span>أعلى نتيجة حققتها: {highScore} نقطة</span>
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const target = goalSheetGameId;
+                  setGoalSheetGameId(null);
+                  launchGame(target);
+                }}
+                className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold"
+              >
+                ابدأ اللعب الآن
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

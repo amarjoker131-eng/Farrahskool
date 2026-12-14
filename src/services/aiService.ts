@@ -12,14 +12,19 @@ import type {
   TermNumber,
 } from '../types/curriculum';
 import {
+  AiProviderError,
   callByokGeminiTts,
   callByokJson,
   callByokText,
   callByokTranscribe,
+  type ConnectionTestResult,
+  fetchAvailableModels,
   resolveActiveByok,
   streamByokChat,
   testByokConnection,
 } from './aiByokClient';
+
+export { AiProviderError, fetchAvailableModels, type ConnectionTestResult };
 
 export interface TutorMessage {
   role: 'user' | 'assistant';
@@ -203,7 +208,9 @@ function buildFarahClientPrompt(params: {
 
 async function getOptionalByokCreds() {
   const aiConfig = useAppStore.getState().aiConfig;
-  return resolveActiveByok(aiConfig);
+  return resolveActiveByok(aiConfig, (newModel) => {
+    useAppStore.getState().updateAiConfig({ model: newModel });
+  });
 }
 
 export async function testConfiguredAiConnection(params: {
@@ -211,9 +218,13 @@ export async function testConfiguredAiConnection(params: {
   model: string;
   apiKey: string;
   customBaseUrl?: string;
-}): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
+}): Promise<ConnectionTestResult> {
   if (!isOnline()) {
-    return { ok: false, error: 'لا يوجد اتصال بالإنترنت حالياً لاختبار المزود.' };
+    return {
+      ok: false,
+      error: 'لا يوجد اتصال',
+      diagnostic: 'Network · Browser reports offline',
+    };
   }
   if (params.provider === 'app_server') {
     const started = performance.now();
@@ -221,20 +232,40 @@ export async function testConfiguredAiConnection(params: {
       const res = await fetch(buildUrl('/api/health'));
       const data = (await res.json().catch(() => ({}))) as { ok?: boolean; aiReady?: boolean };
       if (!res.ok || !data.ok) {
-        return { ok: false, error: 'تعذر الوصول إلى خادم التطبيق الافتراضي.' };
+        return {
+          ok: false,
+          error: 'تعذر الوصول إلى خادم التطبيق الافتراضي.',
+          diagnostic: `HTTP ${res.status} · /api/health failed`,
+        };
       }
       if (!data.aiReady) {
         return {
           ok: false,
-          error: 'الخادم متصل، لكن مفتاح GEMINI_API_KEY غير مضبوط عليه. يمكنك إدخال مفتاحك المجاني هنا لتشغيل الذكاء الاصطناعي فوراً.',
+          error:
+            'الخادم متصل، لكن مفتاح GEMINI_API_KEY غير مضبوط عليه. يمكنك إدخال مفتاحك المجاني هنا لتشغيل الذكاء الاصطناعي فوراً.',
+          diagnostic: 'HTTP 200 · Server aiReady=false',
         };
       }
-      return { ok: true, latencyMs: Math.round(performance.now() - started) };
+      return {
+        ok: true,
+        modelUsed: 'خادم التطبيق',
+        latencyMs: Math.round(performance.now() - started),
+      };
     } catch {
-      return { ok: false, error: 'خادم التطبيق غير متاح في هذه البيئة؛ اختر مزوداً مجانياً وأدخل مفتاح API.' };
+      return {
+        ok: false,
+        error:
+          'خادم التطبيق غير متاح في هذه البيئة؛ اختر مزوداً مجانياً وأدخل مفتاح API.',
+        diagnostic: 'Network · Could not reach /api/health',
+      };
     }
   }
-  return testByokConnection(params);
+  return testByokConnection({
+    ...params,
+    onModelAutoSwitched: (newModel) => {
+      useAppStore.getState().updateAiConfig({ model: newModel });
+    },
+  });
 }
 
 /**

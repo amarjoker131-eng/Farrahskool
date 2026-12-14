@@ -8,7 +8,6 @@ export interface AiProviderCatalogEntry {
   keyPlaceholder: string;
   keyHint: string;
   defaultBaseUrl: string;
-  models: AiModelOption[];
 }
 
 export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
@@ -20,39 +19,15 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
     keyPlaceholder: '',
     keyHint: 'لا يحتاج لمفتاح شخصي من المستخدم.',
     defaultBaseUrl: '',
-    models: [
-      {
-        id: 'gemini-4-hydrogen',
-        label: 'النموذج الافتراضي السريع (خادم التطبيق)',
-        freeTier: true,
-      },
-    ],
   },
   {
     id: 'google_gemini',
     name: 'Google Gemini (مجاني)',
-    subtitle: 'مفتاح مجاني من Google AI Studio — يدعم النصوص، البث، والنطق والتفريغ الصوتي.',
+    subtitle: 'مفتاح مجاني من Google AI Studio — يجلب قائمة النماذج المتاحة لحسابك تلقائياً.',
     requiresKey: true,
-    keyPlaceholder: 'AIzaSy...',
-    keyHint: 'احصل على مفتاح مجاني من aistudio.google.com ثم الصقه هنا.',
+    keyPlaceholder: 'AIza... أو AQ....',
+    keyHint: 'احصل على مفتاح مجاني من aistudio.google.com ثم الصقه هنا (تُقبل مفاتيح AIza وAQ دون قيود).',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    models: [
-      {
-        id: 'gemini-2.5-flash',
-        label: 'Gemini 2.5 Flash (مجاني ومتوازن — موصى به)',
-        freeTier: true,
-      },
-      {
-        id: 'gemini-2.5-flash-lite',
-        label: 'Gemini 2.5 Flash-Lite (مجاني وخفيف وسريع)',
-        freeTier: true,
-      },
-      {
-        id: 'gemini-2.5-pro',
-        label: 'Gemini 2.5 Pro (للمسائل المعقدة والشعب العلمية)',
-        freeTier: true,
-      },
-    ],
   },
   {
     id: 'groq',
@@ -62,54 +37,15 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
     keyPlaceholder: 'gsk_...',
     keyHint: 'احصل على مفتاح مجاني من console.groq.com/keys ثم الصقه هنا.',
     defaultBaseUrl: 'https://api.groq.com/openai/v1',
-    models: [
-      {
-        id: 'llama-3.3-70b-versatile',
-        label: 'Llama 3.3 70B Versatile (مجاني — ممتاز للعربية)',
-        freeTier: true,
-      },
-      {
-        id: 'llama-3.1-8b-instant',
-        label: 'Llama 3.1 8B Instant (مجاني وفائق السرعة)',
-        freeTier: true,
-      },
-      {
-        id: 'qwen/qwen3-32b',
-        label: 'Qwen 3 32B (مجاني — قوي في الرياضيات والعلوم)',
-        freeTier: true,
-      },
-    ],
   },
   {
     id: 'openrouter',
-    name: 'OpenRouter (نماذج :free مجانية)',
+    name: 'OpenRouter (نماذج مجانية)',
     subtitle: 'يجمع عدة نماذج مجانية تنتهي بـ :free دون رسوم.',
     requiresKey: true,
     keyPlaceholder: 'sk-or-v1-...',
-    keyHint: 'احصل على مفتاح مجاني من openrouter.ai/keys واختر أي نموذج مجاني.',
+    keyHint: 'احصل على مفتاح مجاني من openrouter.ai/keys واختر أي نموذج متاح.',
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
-    models: [
-      {
-        id: 'google/gemma-3-27b-it:free',
-        label: 'Gemma 3 27B (:free — مجاني وواضح بالعربية)',
-        freeTier: true,
-      },
-      {
-        id: 'meta-llama/llama-3.3-70b-instruct:free',
-        label: 'Llama 3.3 70B (:free — مجاني ومتوازن)',
-        freeTier: true,
-      },
-      {
-        id: 'qwen/qwen3-235b-a22b:free',
-        label: 'Qwen 3 235B (:free — مجاني ومتقدم)',
-        freeTier: true,
-      },
-      {
-        id: 'deepseek/deepseek-r1-0528:free',
-        label: 'DeepSeek R1 (:free — مجاني للتفكير الرياضي)',
-        freeTier: true,
-      },
-    ],
   },
   {
     id: 'custom_openai',
@@ -117,15 +53,8 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
     subtitle: 'لأي مزود يدعم مسار /chat/completions عبر HTTPS.',
     requiresKey: true,
     keyPlaceholder: 'sk-...',
-    keyHint: 'أدخل رابط HTTPS الأساسي (مثلاً https://api.example.com/v1) واسم النموذج.',
+    keyHint: 'أدخل رابط HTTPS الأساسي (مثلاً https://api.example.com/v1) وسيتم جلب النماذج أو إدخالها يدوياً.',
     defaultBaseUrl: '',
-    models: [
-      {
-        id: 'gpt-4o-mini',
-        label: 'أدخل اسم النموذج يدوياً بالأسفل',
-        freeTier: false,
-      },
-    ],
   },
 ];
 
@@ -170,6 +99,73 @@ export function maskApiKey(key: string): string {
   if (!clean) return '';
   if (clean.length <= 8) return '••••••••';
   return `${clean.slice(0, 4)}••••••${clean.slice(-4)}`;
+}
+
+// ============================================================================
+// Dynamic Provider Models Cache (Non-sensitive public model metadata only)
+// ============================================================================
+const DYNAMIC_MODELS_CACHE_KEY = 'farah-dynamic-models-v1';
+const DYNAMIC_TTS_MODELS_CACHE_KEY = 'farah-dynamic-gemini-tts-v1';
+
+export function getCachedDynamicModels(provider: AiProviderId): AiModelOption[] {
+  if (provider === 'app_server') return [];
+  try {
+    const raw = localStorage.getItem(DYNAMIC_MODELS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Record<string, AiModelOption[]>;
+    const list = parsed?.[provider];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export function setCachedDynamicModels(provider: AiProviderId, models: AiModelOption[]): void {
+  if (provider === 'app_server') return;
+  try {
+    const raw = localStorage.getItem(DYNAMIC_MODELS_CACHE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, AiModelOption[]>) : {};
+    parsed[provider] = models;
+    localStorage.setItem(DYNAMIC_MODELS_CACHE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export function getCachedGeminiTtsModels(): string[] {
+  try {
+    const raw = localStorage.getItem(DYNAMIC_TTS_MODELS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function setCachedGeminiTtsModels(models: string[]): void {
+  try {
+    localStorage.setItem(DYNAMIC_TTS_MODELS_CACHE_KEY, JSON.stringify(models));
+  } catch {
+    // Ignore
+  }
+}
+
+export function clearCachedDynamicModels(provider?: AiProviderId): void {
+  try {
+    if (!provider) {
+      localStorage.removeItem(DYNAMIC_MODELS_CACHE_KEY);
+      localStorage.removeItem(DYNAMIC_TTS_MODELS_CACHE_KEY);
+      return;
+    }
+    const raw = localStorage.getItem(DYNAMIC_MODELS_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, AiModelOption[]>;
+    delete parsed[provider];
+    localStorage.setItem(DYNAMIC_MODELS_CACHE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Ignore
+  }
 }
 
 // ============================================================================

@@ -324,8 +324,8 @@ export default function App() {
         className={
           hideChrome
             ? 'w-full h-full'
-            : route === 'lessons'
-              ? 'max-w-6xl mx-auto px-3 sm:px-6 pt-3 sm:pt-5'
+            : route === 'lessons' || route === 'games'
+              ? 'max-w-6xl mx-auto px-3 sm:px-6 pt-2.5 sm:pt-4'
               : 'max-w-6xl mx-auto px-4 sm:px-6 pt-6 sm:pt-8'
         }
       >

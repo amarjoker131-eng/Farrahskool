@@ -239,7 +239,7 @@ export function buildLessonCards(lesson: CurriculumLesson, level: EducationLevel
     });
   }
 
-  if (lesson.mapExercise && lesson.mapExercise.regions.length > 0) {
+  if (lesson.mapExercise?.regions?.length) {
     cards.push({
       id: `${lesson.id}_map`,
       kind: 'map',

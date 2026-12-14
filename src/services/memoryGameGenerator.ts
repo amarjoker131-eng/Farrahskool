@@ -140,16 +140,18 @@ export function collectHgcLessons(params: {
 
     ([1, 2, 3] as TermNumber[]).forEach((t) => {
       if (term !== 'all' && t !== term) return;
-      for (const rawLesson of subject.lessonsByTerm[t] || []) {
+      for (const rawLesson of subject.lessonsByTerm?.[t] ?? []) {
+        if (!rawLesson) continue;
         const lesson = resolveLessonWithCache(rawLesson, aiCache);
+        if (!lesson) continue;
         if (lessonId !== 'all' && lesson.id !== lessonId) continue;
         // Skip empty placeholder lessons with zero study records
         const hasRecords =
-          (lesson.timeline && lesson.timeline.length > 0) ||
-          (lesson.keyTerms && lesson.keyTerms.length > 0) ||
-          lesson.flashcards.length > 0 ||
-          lesson.quiz.length > 0 ||
-          Boolean(lesson.mapExercise && lesson.mapExercise.regions.length > 0);
+          (Array.isArray(lesson.timeline) && lesson.timeline.length > 0) ||
+          (Array.isArray(lesson.keyTerms) && lesson.keyTerms.length > 0) ||
+          (Array.isArray(lesson.flashcards) && lesson.flashcards.length > 0) ||
+          (Array.isArray(lesson.quiz) && lesson.quiz.length > 0) ||
+          Boolean(Array.isArray(lesson.mapExercise?.regions) && lesson.mapExercise.regions.length > 0);
         if (!hasRecords) continue;
 
         entries.push({
@@ -348,7 +350,7 @@ export function generateTimelineOrderRound(
 
   // 3) Fallback to 'order' quiz items (supports Civic / Geography / History sequence questions from JSON)
   for (const e of shuffleArray(entries)) {
-    const orderQuiz = e.lesson.quiz.find((q) => q.type === 'order' && q.correctAnswer.includes('||'));
+    const orderQuiz = (e.lesson.quiz || []).find((q) => q.type === 'order' && q.correctAnswer.includes('||'));
     if (orderQuiz) {
       const parts = orderQuiz.correctAnswer.split('||').map((p) => p.trim()).filter(Boolean);
       if (parts.length >= 3) {
@@ -567,7 +569,7 @@ export function generateMemoryMatchDeck(
 
   for (const e of shuffleArray(entries)) {
     // 1) Match quiz pairs explicitly authored (e.g., حق ↔ واجب, مدينة ↔ ولاية, مصطلح ↔ تعريف)
-    for (const q of e.lesson.quiz) {
+    for (const q of e.lesson.quiz || []) {
       if (q.type === 'match' && q.matchPairs) {
         q.matchPairs.forEach((mp, idx) => {
           pushUnique({
@@ -617,7 +619,7 @@ export function generateMemoryMatchDeck(
     });
 
     // 4) Concise flashcards
-    e.lesson.flashcards.forEach((fc) => {
+    (e.lesson.flashcards || []).forEach((fc) => {
       const cleanBack = fc.back.replace(/\.$/, '').trim();
       if (fc.front.length <= 68 && cleanBack.length <= 68) {
         pushUnique({
@@ -667,7 +669,7 @@ export function generateFillBlankQuestions(
       const d = tl.date.trim();
       if (d && d.length <= 32 && !dateBank.includes(d)) dateBank.push(d);
     }
-    for (const q of e.lesson.quiz) {
+    for (const q of e.lesson.quiz || []) {
       if (q.type === 'fill' && q.correctAnswer.trim().length <= 48) {
         pushTerm(e.category, q.correctAnswer);
       }
@@ -679,7 +681,7 @@ export function generateFillBlankQuestions(
 
   for (const e of shuffleArray(entries)) {
     // A. Direct authored 'fill' quiz items from JSON
-    for (const q of e.lesson.quiz) {
+    for (const q of e.lesson.quiz || []) {
       if (q.type !== 'fill') continue;
       if (seenSentences.has(q.question)) continue;
       seenSentences.add(q.question);
@@ -797,7 +799,7 @@ export function generateSpeedTfQuestions(
 
   for (const e of shuffleArray(entries)) {
     // 1) Native TF questions from JSON
-    for (const q of e.lesson.quiz) {
+    for (const q of e.lesson.quiz || []) {
       if (q.type !== 'tf') continue;
       const isTrue = q.correctAnswer.trim() === 'صحيح';
       pushUnique({

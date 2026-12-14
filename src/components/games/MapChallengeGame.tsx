@@ -241,7 +241,7 @@ export const MapChallengeGame: React.FC<MapChallengeGameProps> = ({
                   <path d="M25,24 Q50,22 75,24" fill="none" stroke="#d97706" strokeOpacity="0.25" strokeDasharray="1.5 1.5" strokeWidth="0.35" />
                 </svg>
 
-                {currentMap.mapData.regions.map((reg) => {
+                {(currentMap.mapData.regions ?? []).map((reg) => {
                   const solved = solvedIds.includes(reg.id);
                   return (
                     <button

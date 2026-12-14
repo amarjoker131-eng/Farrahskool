@@ -17,7 +17,7 @@ export const InteractiveMapExercise: React.FC<InteractiveMapExerciseProps> = ({ 
     setFeedback(null);
   }, [mapData]);
 
-  if (!mapData || !mapData.regions.length) {
+  if (!mapData || !mapData.regions?.length) {
     return (
       <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/30 p-6 text-center space-y-2">
         <MapPin className="w-7 h-7 text-slate-400 mx-auto" />

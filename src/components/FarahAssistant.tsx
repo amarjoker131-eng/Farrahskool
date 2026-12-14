@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   Award,
   BookOpen,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Headphones,
   HelpCircle,
   Lightbulb,
@@ -30,6 +32,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import farahMascotImg from '../assets/images/farah_mascot_guide_1797171061656.jpg';
 import {
+  AiProviderError,
   analyzeMistakesWithFarah,
   evaluateOralAnswer,
   getSafeAiFirstName,
@@ -116,10 +119,35 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [interimText, setInterimText] = useState('');
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<{
+    message: string;
+    diagnostic?: string;
+    isInfo?: boolean;
+  } | null>(null);
+  const [copiedDiag, setCopiedDiag] = useState(false);
   const [online, setOnline] = useState(() => isOnline());
   const [showMicConsent, setShowMicConsent] = useState(false);
   const [pendingMicVoiceMode, setPendingMicVoiceMode] = useState(false);
+
+  // Floating FAB suppression, CTA avoidance & draggable coordinates
+  const [suppressFabCount, setSuppressFabCount] = useState(0);
+  const [avoidBottomCta, setAvoidBottomCta] = useState(false);
+  const [fabPos, setFabPos] = useState<{ x: number; y: number } | null>(null);
+  const dragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  }>({
+    active: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+  });
 
   // Oral quiz & interactive exercise states
   const [activeOralQuestion, setActiveOralQuestion] = useState<OralQuestionResult | null>(null);
@@ -149,19 +177,78 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
   const safeFirstName = getSafeAiFirstName(profile, assistantPrefs.shareFirstNameWithAi);
 
-  // Subscribe to online/offline status & speechQueue state
+  const clampFabCoords = useCallback(
+    (x: number, y: number) => {
+      if (typeof window === 'undefined') return { x, y };
+      const size = 48;
+      const isMobile = window.innerWidth < 768;
+      const minX = 10;
+      const maxX = Math.max(minX, window.innerWidth - size - 10);
+      const minY = 64;
+      const bottomGuard = isMobile
+        ? avoidBottomCta
+          ? 136
+          : 78
+        : avoidBottomCta
+          ? 76
+          : 20;
+      const maxY = Math.max(minY, window.innerHeight - size - bottomGuard);
+      return {
+        x: Math.min(maxX, Math.max(minX, x)),
+        y: Math.min(maxY, Math.max(minY, y)),
+      };
+    },
+    [avoidBottomCta]
+  );
+
+  // Subscribe to online/offline, speechQueue, FAB suppression/avoidance & auto-switch toast
   useEffect(() => {
     const onOnline = () => setOnline(true);
     const onOffline = () => setOnline(false);
+    const onSuppress = (ev: Event) => {
+      const flag = Boolean((ev as CustomEvent<boolean>).detail);
+      setSuppressFabCount((c) => Math.max(0, c + (flag ? 1 : -1)));
+    };
+    const onAvoidBottom = (ev: Event) => {
+      setAvoidBottomCta(Boolean((ev as CustomEvent<boolean>).detail));
+    };
+    const onModelSwitched = (ev: Event) => {
+      const nextModel = (ev as CustomEvent<{ model?: string }>).detail?.model;
+      if (nextModel) {
+        setErrorBanner({
+          message: `غيّرتُ النموذج تلقائياً إلى ${nextModel}`,
+          isInfo: true,
+        });
+      }
+    };
+
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('farah-fab:suppress', onSuppress);
+    window.addEventListener('farah-fab:avoid-bottom', onAvoidBottom);
+    window.addEventListener('farah-ai:model-switched', onModelSwitched);
     const unsubQueue = speechQueue.subscribe(setQueueState);
+
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('farah-fab:suppress', onSuppress);
+      window.removeEventListener('farah-fab:avoid-bottom', onAvoidBottom);
+      window.removeEventListener('farah-ai:model-switched', onModelSwitched);
       unsubQueue();
     };
   }, []);
+
+  // Re-clamp dragged FAB position whenever window resizes or bottom CTA guard updates
+  useEffect(() => {
+    if (!fabPos) return;
+    setFabPos((prev) => (prev ? clampFabCoords(prev.x, prev.y) : null));
+    const onResize = () => {
+      setFabPos((prev) => (prev ? clampFabCoords(prev.x, prev.y) : null));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [avoidBottomCta, clampFabCoords, fabPos !== null]);
 
   // Track assistant usage time every 5s when assistant is open
   useEffect(() => {
@@ -219,12 +306,17 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
   const guardCanCallAi = useCallback((): boolean => {
     setErrorBanner(null);
+    setCopiedDiag(false);
     if (!online) {
-      setErrorBanner('أنت الآن بدون إنترنت. تتوقف فرح الذكية مؤقتاً وتبقى الدروس والبطاقات والألعاب شغالة.');
+      setErrorBanner({
+        message: 'أنت الآن بدون إنترنت. تتوقف فرح الذكية مؤقتاً وتبقى الدروس والبطاقات والألعاب شغالة.',
+      });
       return false;
     }
     if (parentalLimitReached) {
-      setErrorBanner('انتهى وقت المساعدة الذكية لليوم وفق وضع الأهل! واصل مراجعتك في البطاقات والألعاب.');
+      setErrorBanner({
+        message: 'انتهى وقت المساعدة الذكية لليوم وفق وضع الأهل! واصل مراجعتك في البطاقات والألعاب.',
+      });
       return false;
     }
     return true;
@@ -295,10 +387,11 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'تعذر الاتصال بالمساعدة فرح حالياً.';
+        const diag = err instanceof AiProviderError ? err.diagnostic : undefined;
         updateFarahMessage(chatKey, assistantMsgId, {
           content: `عذراً، ${msg}`,
         });
-        setErrorBanner(msg);
+        setErrorBanner({ message: msg, diagnostic: diag });
       } finally {
         setStreaming(false);
         streamAbortRef.current = null;
@@ -324,7 +417,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
   const handleAskOralQuestion = useCallback(async () => {
     if (streaming || !guardCanCallAi()) return;
     if (!lesson) {
-      setErrorBanner('افتح درساً أولاً لتتمكن فرح من اختبارك شفهياً في محتواه.');
+      setErrorBanner({ message: 'افتح درساً أولاً لتتمكن فرح من اختبارك شفهياً في محتواه.' });
       return;
     }
 
@@ -351,7 +444,10 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       });
       speakTextWithFarah(q.question, msgId);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'تعذر تحضير سؤال شفهي الآن.');
+      setErrorBanner({
+        message: err instanceof Error ? err.message : 'تعذر تحضير سؤال شفهي الآن.',
+        diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
+      });
     } finally {
       setStreaming(false);
     }
@@ -414,7 +510,10 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       });
       speakTextWithFarah(`${plan.summary}. ${plan.encouragement}`, msgId);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'تعذر تحليل الأخطاء حالياً.');
+      setErrorBanner({
+        message: err instanceof Error ? err.message : 'تعذر تحليل الأخطاء حالياً.',
+        diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
+      });
     } finally {
       setStreaming(false);
     }
@@ -488,7 +587,10 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
             setActiveOralQuestion(null);
           }
         } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : 'تعذر تقييم إجابتك حالياً.');
+          setErrorBanner({
+            message: err instanceof Error ? err.message : 'تعذر تقييم إجابتك حالياً.',
+            diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
+          });
         } finally {
           setStreaming(false);
         }
@@ -556,7 +658,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
   const actuallyStartMic = useCallback(
     (autoSubmitVoice: boolean) => {
       if (!assistantPrefs.micEnabled) {
-        setErrorBanner('تم إيقاف الميكروفون من إعدادات الحساب؛ يمكنك الكتابة مباشرة.');
+        setErrorBanner({ message: 'تم إيقاف الميكروفون من إعدادات الحساب؛ يمكنك الكتابة مباشرة.' });
         return;
       }
       if (listening) {
@@ -585,7 +687,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
           }
         },
         onError: (msg, permDenied) => {
-          setErrorBanner(msg);
+          setErrorBanner({ message: msg });
           if (permDenied) {
             setInterimText('');
           }
@@ -601,7 +703,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
   const handleMicPress = (autoSubmitVoice: boolean) => {
     if (!assistantPrefs.micEnabled) {
-      setErrorBanner('الميكروفون مغلق في الإعدادات. فعّله من إعدادات الحساب أو اكتب سؤالك.');
+      setErrorBanner({ message: 'الميكروفون مغلق في الإعدادات. فعّله من إعدادات الحساب أو اكتب سؤالك.' });
       return;
     }
     if (listening) {
@@ -632,30 +734,80 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
         ? 'speaking'
         : 'idle';
 
+  const showFab = !isOpen && !voiceModeOpen && !showMicConsent && suppressFabCount === 0;
+
   return (
     <>
       {/* =====================================================================
-       * Floating Circular Farah Portrait Button
+       * Compact 46px Draggable Circular Farah Portrait Button
        * ===================================================================*/}
-      {!isOpen && !voiceModeOpen && (
+      {showFab && (
         <button
           type="button"
-          onClick={() => setIsOpen(true)}
-          aria-label="افتح المساعدة الذكية فرح"
-          title="اسأل فرح"
-          className="fixed bottom-20 left-4 z-40 group flex items-center gap-2 rounded-full p-[3px] bg-gradient-to-br from-emerald-400 via-sky-500 to-amber-400 shadow-xl hover:scale-105 active:scale-95 transition-transform"
+          onPointerDown={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            dragRef.current = {
+              active: true,
+              moved: false,
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: fabPos ? fabPos.x : rect.left,
+              origY: fabPos ? fabPos.y : rect.top,
+            };
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // Ignore
+            }
+          }}
+          onPointerMove={(e) => {
+            if (!dragRef.current.active) return;
+            const dx = e.clientX - dragRef.current.startX;
+            const dy = e.clientY - dragRef.current.startY;
+            if (!dragRef.current.moved && Math.hypot(dx, dy) > 6) {
+              dragRef.current.moved = true;
+            }
+            if (dragRef.current.moved) {
+              setFabPos(clampFabCoords(dragRef.current.origX + dx, dragRef.current.origY + dy));
+            }
+          }}
+          onPointerUp={() => {
+            const wasMoved = dragRef.current.moved;
+            dragRef.current.active = false;
+            if (!wasMoved) {
+              setIsOpen(true);
+            }
+          }}
+          onPointerCancel={() => {
+            dragRef.current.active = false;
+          }}
+          aria-label="افتح المساعدة الذكية فرح (اسحب لتحريك الموقع)"
+          title="اسأل فرح — يمكنك سحب الزر لأي مكان"
+          style={
+            fabPos
+              ? { left: `${fabPos.x}px`, top: `${fabPos.y}px`, right: 'auto', bottom: 'auto' }
+              : undefined
+          }
+          className={`fixed z-40 touch-none select-none cursor-grab active:cursor-grabbing group flex items-center rounded-full p-[2px] bg-gradient-to-br from-emerald-400 via-sky-500 to-amber-400 shadow-lg hover:scale-105 active:scale-95 transition-transform ${
+            fabPos
+              ? ''
+              : avoidBottomCta
+                ? 'left-4 bottom-[132px] md:bottom-20'
+                : 'left-4 bottom-20 md:bottom-6'
+          }`}
         >
-          <div className="relative w-14 h-14 rounded-full overflow-hidden bg-white dark:bg-slate-900 border-2 border-white dark:border-slate-900">
+          <div className="relative w-11 h-11 rounded-full overflow-hidden bg-white dark:bg-slate-900 border-[1.5px] border-white dark:border-slate-900">
             <img
               src={farahMascotImg}
               alt="فرح المساعدة الذكية"
               referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
+              draggable={false}
+              className="w-full h-full object-cover pointer-events-none"
             />
           </div>
           {queueState.status === 'playing' && (
-            <span className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow">
-              <Volume2 className="w-3.5 h-3.5" />
+            <span className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow">
+              <Volume2 className="w-3 h-3" />
             </span>
           )}
         </button>
@@ -795,18 +947,55 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 )}
 
                 {errorBanner && online && !parentalLimitReached && (
-                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3 py-2 flex items-center justify-between gap-2 text-xs font-bold text-rose-800 dark:text-rose-200">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      <span className="truncate">{errorBanner}</span>
+                  <div
+                    className={`shrink-0 mx-3 mt-2 rounded-xl border px-3 py-2 space-y-1.5 text-xs font-bold ${
+                      errorBanner.isInfo
+                        ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-100'
+                        : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {errorBanner.isInfo ? (
+                          <Sparkles className="w-4 h-4 shrink-0 text-sky-600" />
+                        ) : (
+                          <AlertTriangle className="w-4 h-4 shrink-0" />
+                        )}
+                        <span className="truncate">{errorBanner.message}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setErrorBanner(null)}
+                        className={errorBanner.isInfo ? 'text-sky-600 shrink-0' : 'text-rose-600 shrink-0'}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setErrorBanner(null)}
-                      className="text-rose-600 shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+
+                    {errorBanner.diagnostic && (
+                      <div
+                        dir="ltr"
+                        className="flex items-center justify-between gap-2 rounded-lg bg-white/80 dark:bg-slate-950/60 border border-rose-200/80 dark:border-rose-900 px-2 py-1 text-[10px] font-mono font-normal text-slate-700 dark:text-slate-300"
+                      >
+                        <span className="truncate select-all">{errorBanner.diagnostic}</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(errorBanner.diagnostic!);
+                              setCopiedDiag(true);
+                              window.setTimeout(() => setCopiedDiag(false), 1800);
+                            } catch {
+                              // Ignore
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-sans text-[10px] font-bold shrink-0"
+                        >
+                          {copiedDiag ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedDiag ? 'تم' : 'نسخ'}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 

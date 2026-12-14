@@ -41,7 +41,7 @@ export const DEFAULT_ASSISTANT_PREFS: AssistantPreferences = {
 
 export const DEFAULT_AI_CONFIG: AiProviderConfig = {
   provider: 'app_server',
-  model: 'gemini-4-hydrogen',
+  model: '',
   customBaseUrl: '',
   persistKeyOnDevice: true,
 };

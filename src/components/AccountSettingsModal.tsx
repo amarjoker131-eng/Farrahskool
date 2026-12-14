@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   Bot,
   Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   GraduationCap,
@@ -37,13 +38,14 @@ import {
   AI_PROVIDER_CATALOG,
   clearUserApiKey,
   getActiveApiKeySync,
+  getCachedDynamicModels,
   getProviderCatalogEntry,
   hydrateUserApiKey,
   maskApiKey,
   saveUserApiKey,
   validateCustomBaseUrl,
 } from '../services/aiKeyVault';
-import { testConfiguredAiConnection } from '../services/aiService';
+import { fetchAvailableModels, testConfiguredAiConnection } from '../services/aiService';
 import { type UnifiedVoiceInfo, voiceService } from '../services/voiceService';
 import {
   type FontScale,
@@ -53,6 +55,7 @@ import {
   useVoicePrefs,
 } from '../store/useAppStore';
 import type {
+  AiModelOption,
   AiProviderId,
   EducationLevel,
   HighSchoolStream,
@@ -125,11 +128,87 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [savedMaskedKey, setSavedMaskedKey] = useState('');
   const [showKeyText, setShowKeyText] = useState(false);
+  const [dynamicModels, setDynamicModels] = useState<AiModelOption[]>(() =>
+    getCachedDynamicModels(aiConfig.provider)
+  );
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [manualModelMode, setManualModelMode] = useState(false);
   const [testingConnection, setTestingConnection] = useState(false);
+  const [copiedDiagnostic, setCopiedDiagnostic] = useState(false);
   const [aiStatusFeedback, setAiStatusFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
+    diagnostic?: string;
   } | null>(null);
+
+  const loadModelsForProvider = useCallback(
+    async (params: {
+      provider: AiProviderId;
+      apiKey: string;
+      customBaseUrl?: string;
+      currentModel?: string;
+      syncToStoreIfSameProvider?: boolean;
+    }): Promise<AiModelOption[]> => {
+      if (params.provider === 'app_server') {
+        setDynamicModels([]);
+        return [];
+      }
+
+      const keyToUse = params.apiKey.trim();
+      if (!keyToUse && params.provider !== 'openrouter') {
+        const cached = getCachedDynamicModels(params.provider);
+        setDynamicModels(cached);
+        return cached;
+      }
+
+      setFetchingModels(true);
+      try {
+        const res = await fetchAvailableModels({
+          provider: params.provider,
+          apiKey: keyToUse,
+          customBaseUrl: params.customBaseUrl,
+        });
+
+        if (res.ok) {
+          setDynamicModels(res.models);
+          if (res.models.length > 0) {
+            const desired = (params.currentModel || '').trim();
+            const stillValid = desired && res.models.some((m) => m.id === desired);
+            const chosen = stillValid ? desired : res.models[0].id;
+            setAiModelDraft(chosen);
+            setManualModelMode(false);
+            if (params.syncToStoreIfSameProvider && chosen !== aiConfig.model) {
+              updateAiConfig({ model: chosen });
+            }
+          }
+          return res.models;
+        }
+
+        const cached = getCachedDynamicModels(params.provider);
+        setDynamicModels(cached);
+        if (res.error) {
+          setAiStatusFeedback({
+            type: 'error',
+            text: res.error,
+            diagnostic: res.diagnostic,
+          });
+        }
+        return cached;
+      } finally {
+        setFetchingModels(false);
+      }
+    },
+    [aiConfig.model, updateAiConfig]
+  );
+
+  // Suppress floating Farah button while AccountSettingsModal is open
+  useEffect(() => {
+    if (!isOpen) return;
+    window.dispatchEvent(new CustomEvent('farah-fab:suppress', { detail: true }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('farah-fab:suppress', { detail: false }));
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -144,13 +223,26 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
       setPersistKeyDraft(aiConfig.persistKeyOnDevice);
       setApiKeyDraft('');
       setShowKeyText(false);
+      setManualModelMode(false);
+      setCopiedDiagnostic(false);
       setAiStatusFeedback(null);
+      setDynamicModels(getCachedDynamicModels(aiConfig.provider));
 
       let active = true;
       void hydrateUserApiKey().then((loaded) => {
         if (!active) return;
         const current = loaded || getActiveApiKeySync();
         setSavedMaskedKey(current ? maskApiKey(current) : '');
+
+        if (aiConfig.provider !== 'app_server' && (current || aiConfig.provider === 'openrouter')) {
+          void loadModelsForProvider({
+            provider: aiConfig.provider,
+            apiKey: current,
+            customBaseUrl: aiConfig.customBaseUrl,
+            currentModel: aiConfig.model,
+            syncToStoreIfSameProvider: true,
+          });
+        }
       });
 
       void voiceService.checkArabicVoiceAvailable(false).then((ok) => {
@@ -170,7 +262,15 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
         unsub();
       };
     }
-  }, [isOpen, activeProfile, aiConfig.provider, aiConfig.model, aiConfig.customBaseUrl, aiConfig.persistKeyOnDevice]);
+  }, [
+    isOpen,
+    activeProfile,
+    aiConfig.provider,
+    aiConfig.model,
+    aiConfig.customBaseUrl,
+    aiConfig.persistKeyOnDevice,
+    loadModelsForProvider,
+  ]);
 
   if (!isOpen) return null;
 
@@ -876,35 +976,81 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 <KeyRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 <span>الذكاء الاصطناعي ومفتاح API</span>
               </h3>
-              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate max-w-[220px]" dir="auto">
                 {getProviderCatalogEntry(aiConfig.provider).name}
-                {aiConfig.provider !== 'app_server' ? ` · ${aiConfig.model}` : ''}
+                {aiConfig.provider !== 'app_server' && aiConfig.model ? ` · ${aiConfig.model}` : ''}
               </span>
             </div>
 
             {(() => {
               const selectedCatalog = getProviderCatalogEntry(aiProviderDraft);
-              const isPresetModel = selectedCatalog.models.some((m) => m.id === aiModelDraft);
+              const isModelInDynamicList = dynamicModels.some((m) => m.id === aiModelDraft);
 
               const handleSelectProvider = (nextProvider: AiProviderId) => {
-                const entry = getProviderCatalogEntry(nextProvider);
                 setAiProviderDraft(nextProvider);
-                setAiModelDraft(entry.models[0]?.id ?? '');
                 setAiStatusFeedback(null);
+                setCopiedDiagnostic(false);
+                setManualModelMode(false);
+
                 if (nextProvider === 'app_server') {
+                  setAiModelDraft('');
+                  setDynamicModels([]);
                   updateAiConfig({
                     provider: 'app_server',
-                    model: entry.models[0]?.id ?? 'gemini-4-hydrogen',
+                    model: '',
+                  });
+                  return;
+                }
+
+                const cached = getCachedDynamicModels(nextProvider);
+                setDynamicModels(cached);
+                const fallbackSelection =
+                  nextProvider === aiConfig.provider && aiConfig.model
+                    ? aiConfig.model
+                    : cached[0]?.id ?? '';
+                setAiModelDraft(fallbackSelection);
+
+                const typedKey = apiKeyDraft.trim();
+                const storedForSameProvider =
+                  nextProvider === aiConfig.provider ? getActiveApiKeySync().trim() : '';
+                const keyToUse = typedKey || storedForSameProvider;
+                if (keyToUse || nextProvider === 'openrouter') {
+                  void loadModelsForProvider({
+                    provider: nextProvider,
+                    apiKey: keyToUse,
+                    customBaseUrl: customBaseUrlDraft,
+                    currentModel: fallbackSelection,
+                    syncToStoreIfSameProvider: nextProvider === aiConfig.provider,
+                  });
+                }
+              };
+
+              const handleRefreshModels = async () => {
+                setAiStatusFeedback(null);
+                setCopiedDiagnostic(false);
+                const keyToUse = apiKeyDraft.trim() || getActiveApiKeySync().trim();
+                const models = await loadModelsForProvider({
+                  provider: aiProviderDraft,
+                  apiKey: keyToUse,
+                  customBaseUrl: customBaseUrlDraft,
+                  currentModel: aiModelDraft,
+                  syncToStoreIfSameProvider: aiProviderDraft === aiConfig.provider,
+                });
+                if (models.length > 0) {
+                  setAiStatusFeedback({
+                    type: 'success',
+                    text: `تم تحديث القائمة (${models.length} نموذج متاح).`,
                   });
                 }
               };
 
               const handleSaveAiSettings = async () => {
                 setAiStatusFeedback(null);
+                setCopiedDiagnostic(false);
                 if (aiProviderDraft === 'app_server') {
                   updateAiConfig({
                     provider: 'app_server',
-                    model: 'gemini-4-hydrogen',
+                    model: '',
                     customBaseUrl: '',
                     persistKeyOnDevice: persistKeyDraft,
                   });
@@ -926,15 +1072,6 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                   }
                 }
 
-                const cleanModel = aiModelDraft.trim() || selectedCatalog.models[0]?.id || '';
-                if (!cleanModel) {
-                  setAiStatusFeedback({
-                    type: 'error',
-                    text: 'يرجى اختيار أو كتابة اسم النموذج.',
-                  });
-                  return;
-                }
-
                 const keyToUse = apiKeyDraft.trim() || getActiveApiKeySync().trim();
                 if (!keyToUse) {
                   setAiStatusFeedback({
@@ -945,43 +1082,72 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 }
 
                 const { savedToDisk } = await saveUserApiKey(keyToUse, persistKeyDraft);
-                updateAiConfig({
-                  provider: aiProviderDraft,
-                  model: cleanModel,
-                  customBaseUrl: customBaseUrlDraft.trim().replace(/\/+$/, ''),
-                  persistKeyOnDevice: persistKeyDraft,
-                });
                 setSavedMaskedKey(maskApiKey(keyToUse));
                 setApiKeyDraft('');
                 setShowKeyText(false);
-                setAiStatusFeedback({
-                  type: 'success',
-                  text: savedToDisk
-                    ? `تم حفظ المفتاح مشفراً على جهازك وتفعيل ${selectedCatalog.name} (${cleanModel}).`
-                    : `تم تفعيل ${selectedCatalog.name} (${cleanModel}) لهذه الجلسة فقط دون حفظ المفتاح على القرص.`,
+
+                // Fetch fresh dynamic models using the newly saved key immediately
+                const fetchedList = await loadModelsForProvider({
+                  provider: aiProviderDraft,
+                  apiKey: keyToUse,
+                  customBaseUrl: customBaseUrlDraft,
+                  currentModel: aiModelDraft,
                 });
+
+                const selectedValid =
+                  aiModelDraft.trim() &&
+                  (fetchedList.length === 0 ||
+                    fetchedList.some((m) => m.id === aiModelDraft.trim()));
+
+                const finalModel = selectedValid
+                  ? aiModelDraft.trim()
+                  : fetchedList[0]?.id || aiModelDraft.trim();
+
+                setAiModelDraft(finalModel);
+                updateAiConfig({
+                  provider: aiProviderDraft,
+                  model: finalModel,
+                  customBaseUrl: customBaseUrlDraft.trim().replace(/\/+$/, ''),
+                  persistKeyOnDevice: persistKeyDraft,
+                });
+
+                if (fetchedList.length > 0 || finalModel) {
+                  setAiStatusFeedback({
+                    type: 'success',
+                    text: savedToDisk
+                      ? `تم حفظ المفتاح مشفراً على جهازك وتفعيل ${selectedCatalog.name}${finalModel ? ` (${finalModel})` : ''}.`
+                      : `تم تفعيل ${selectedCatalog.name}${finalModel ? ` (${finalModel})` : ''} لهذه الجلسة فقط دون حفظ المفتاح على القرص.`,
+                  });
+                }
               };
 
               const handleTestAiConnection = async () => {
                 setAiStatusFeedback(null);
+                setCopiedDiagnostic(false);
                 setTestingConnection(true);
                 try {
                   const keyToTest = apiKeyDraft.trim() || getActiveApiKeySync().trim();
                   const result = await testConfiguredAiConnection({
                     provider: aiProviderDraft,
-                    model: aiModelDraft.trim() || selectedCatalog.models[0]?.id || '',
+                    model: aiModelDraft.trim(),
                     apiKey: keyToTest,
                     customBaseUrl: customBaseUrlDraft,
                   });
                   if (result.ok) {
+                    if (result.modelUsed && result.modelUsed !== aiModelDraft && aiProviderDraft !== 'app_server') {
+                      setAiModelDraft(result.modelUsed);
+                    }
                     setAiStatusFeedback({
                       type: 'success',
-                      text: `الاتصال ناجح ومستعد للعمل (${result.latencyMs ?? 0} مللي ثانية).`,
+                      text: `✓ يعمل بنموذج ${result.modelUsed || aiModelDraft || selectedCatalog.name}${
+                        result.switchedFrom ? ` (تم التبديل تلقائياً من ${result.switchedFrom})` : ''
+                      } · ${result.latencyMs ?? 0} مللي ثانية`,
                     });
                   } else {
                     setAiStatusFeedback({
                       type: 'error',
-                      text: result.error || 'تعذر الاتصال بالمزود.',
+                      text: `✗ ${result.error || 'تعذر الاتصال بالمزود'}`,
+                      diagnostic: result.diagnostic,
                     });
                   }
                 } finally {
@@ -993,16 +1159,27 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 clearUserApiKey();
                 setApiKeyDraft('');
                 setSavedMaskedKey('');
+                setDynamicModels([]);
                 updateAiConfig({
                   provider: 'app_server',
-                  model: 'gemini-4-hydrogen',
+                  model: '',
                 });
                 setAiProviderDraft('app_server');
-                setAiModelDraft('gemini-4-hydrogen');
+                setAiModelDraft('');
                 setAiStatusFeedback({
                   type: 'success',
                   text: 'تم مسح المفتاح نهائياً من الجهاز والعودة إلى الخادم الافتراضي.',
                 });
+              };
+
+              const handleCopyDiagnostic = async (diagnosticText: string) => {
+                try {
+                  await navigator.clipboard.writeText(diagnosticText);
+                  setCopiedDiagnostic(true);
+                  window.setTimeout(() => setCopiedDiagnostic(false), 2000);
+                } catch {
+                  // Ignore clipboard restrictions
+                }
               };
 
               return (
@@ -1040,49 +1217,6 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                   {/* Provider Details when BYOK selected */}
                   {selectedCatalog.requiresKey && (
                     <div className="space-y-3 pt-1">
-                      {/* Free Model Selector */}
-                      <div className="space-y-1.5">
-                        <label
-                          htmlFor="ai-model-select"
-                          className="block text-[11px] font-bold text-slate-600 dark:text-slate-300"
-                        >
-                          النموذج المجاني المختار
-                        </label>
-                        {selectedCatalog.id !== 'custom_openai' && (
-                          <select
-                            id="ai-model-select"
-                            value={isPresetModel ? aiModelDraft : '__custom__'}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              if (val !== '__custom__') {
-                                setAiModelDraft(val);
-                              } else {
-                                setAiModelDraft('');
-                              }
-                            }}
-                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-xs font-semibold min-h-[42px]"
-                          >
-                            {selectedCatalog.models.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.label}
-                              </option>
-                            ))}
-                            <option value="__custom__">إدخال اسم نموذج آخر يدوياً...</option>
-                          </select>
-                        )}
-
-                        {(selectedCatalog.id === 'custom_openai' || !isPresetModel) && (
-                          <input
-                            type="text"
-                            dir="ltr"
-                            value={aiModelDraft}
-                            onChange={(e) => setAiModelDraft(e.target.value)}
-                            placeholder="مثال: llama-3.3-70b-versatile"
-                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono text-left min-h-[40px]"
-                          />
-                        )}
-                      </div>
-
                       {/* Custom OpenAI-compatible Base URL */}
                       {selectedCatalog.id === 'custom_openai' && (
                         <div className="space-y-1">
@@ -1151,6 +1285,73 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                         </p>
                       </div>
 
+                      {/* Dynamic Model Selector + Refresh List */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="ai-model-select"
+                            className="block text-[11px] font-bold text-slate-600 dark:text-slate-300"
+                          >
+                            النموذج المتاح (يُجلب تلقائياً من المزود)
+                          </label>
+                          <button
+                            type="button"
+                            disabled={fetchingModels}
+                            onClick={() => void handleRefreshModels()}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[11px] font-extrabold hover:bg-indigo-100 dark:hover:bg-indigo-950/70 disabled:opacity-50 min-h-[30px]"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${fetchingModels ? 'animate-spin' : ''}`} />
+                            <span>{fetchingModels ? 'جارٍ الجلب...' : 'تحديث القائمة'}</span>
+                          </button>
+                        </div>
+
+                        {dynamicModels.length > 0 ? (
+                          <select
+                            id="ai-model-select"
+                            dir="ltr"
+                            value={manualModelMode || (aiModelDraft && !isModelInDynamicList) ? '__custom__' : aiModelDraft}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === '__custom__') {
+                                setManualModelMode(true);
+                                setAiModelDraft('');
+                              } else {
+                                setManualModelMode(false);
+                                setAiModelDraft(val);
+                                if (aiProviderDraft === aiConfig.provider) {
+                                  updateAiConfig({ model: val });
+                                }
+                              }
+                            }}
+                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-xs font-semibold text-left min-h-[42px]"
+                          >
+                            {dynamicModels.map((m, idx) => (
+                              <option key={m.id} value={m.id}>
+                                {idx === 0 ? `★ ${m.label}` : m.label}
+                              </option>
+                            ))}
+                            <option value="__custom__">إدخال اسم نموذج يدوياً...</option>
+                          </select>
+                        ) : (
+                          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/60 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300">
+                            {fetchingModels
+                              ? 'جارٍ جلب النماذج المتاحة من المزود...'
+                              : 'احفظ المفتاح أو اضغط «تحديث القائمة» لجلب النماذج المتاحة لحسابك، أو اكتب اسم النموذج يدوياً.'}
+                          </div>
+                        )}
+
+                        {(dynamicModels.length === 0 || manualModelMode || (Boolean(aiModelDraft) && !isModelInDynamicList)) && (
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={aiModelDraft}
+                            onChange={(e) => setAiModelDraft(e.target.value)}
+                            placeholder="اكتب معرّف النموذج أو اضغط تحديث القائمة"
+                            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono text-left min-h-[40px]"
+                          />
+                        )}
+                      </div>
+
                       {/* Encrypted Persistence Toggle */}
                       <div className="flex flex-wrap items-center gap-2">
                         <button
@@ -1186,10 +1387,15 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                     {selectedCatalog.requiresKey && (
                       <button
                         type="button"
+                        disabled={fetchingModels}
                         onClick={() => void handleSaveAiSettings()}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold min-h-[42px]"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold min-h-[42px] disabled:opacity-60"
                       >
-                        <Check className="w-4 h-4" />
+                        {fetchingModels ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Check className="w-4 h-4" />
+                        )}
                         <span>حفظ وتفعيل</span>
                       </button>
                     )}
@@ -1220,21 +1426,49 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                     )}
                   </div>
 
-                  {/* Connection / Save Feedback */}
+                  {/* Connection / Save Feedback + Copyable Diagnostic Line */}
                   {aiStatusFeedback && (
                     <div
-                      className={`rounded-xl border p-2.5 flex items-start gap-2 text-xs font-bold ${
+                      className={`rounded-xl border p-2.5 space-y-2 text-xs font-bold ${
                         aiStatusFeedback.type === 'success'
                           ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
                           : 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
                       }`}
                     >
-                      {aiStatusFeedback.type === 'success' ? (
-                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                      ) : (
-                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="flex items-start gap-2">
+                        {aiStatusFeedback.type === 'success' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        )}
+                        <span className="leading-relaxed">{aiStatusFeedback.text}</span>
+                      </div>
+
+                      {aiStatusFeedback.diagnostic && (
+                        <div
+                          dir="ltr"
+                          className="flex items-center justify-between gap-2 rounded-lg bg-white/80 dark:bg-slate-950/60 border border-rose-200/80 dark:border-rose-900 px-2.5 py-1.5 text-[11px] font-mono font-normal text-slate-700 dark:text-slate-300"
+                        >
+                          <span className="truncate select-all">{aiStatusFeedback.diagnostic}</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyDiagnostic(aiStatusFeedback.diagnostic!)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-sans text-[10px] font-bold shrink-0 hover:bg-slate-200"
+                          >
+                            {copiedDiagnostic ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-600" />
+                                <span>تم النسخ</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>نسخ</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
                       )}
-                      <span className="leading-relaxed">{aiStatusFeedback.text}</span>
                     </div>
                   )}
 
