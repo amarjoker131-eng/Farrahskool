@@ -153,6 +153,7 @@ export const MemoryMatchGame: React.FC<MemoryMatchGameProps> = ({
               totalCount: pairs.length,
               xpEarned: Math.max(15, cleanPairs * 8 + 10),
               subjectId: pairs[0]?.subjectId,
+              lessonIds: Array.from(new Set(pairs.map((p) => p.lessonId))),
               mistakes: mistakeList,
             });
           })();

@@ -20,7 +20,10 @@ import {
   X,
 } from 'lucide-react';
 import { getAllSubjects, getSubjectsForStudent } from '../data/curriculumCatalog';
-import { useActiveProgress, useAppStore } from '../store/useAppStore';
+import { LocalAiToggleControl } from '../components/LocalAiControls';
+import { LessonSourceControl, MissingSourceBanner } from '../components/LessonSourceControl';
+import { getEnrichedSubjectsForStudent, useLessonRepoRevision } from '../services/lessonRepository';
+import { useActiveProgress, useAppStore, useSubjectLessonSource } from '../store/useAppStore';
 import {
   classifyHgcSubject,
   collectHgcLessons,
@@ -60,6 +63,8 @@ import { voiceService } from '../services/voiceService';
 interface MemoryGamesPageProps {
   profile: StudentProfile;
   onPlayingChange?: (playing: boolean) => void;
+  initialLessonFocus?: { subjectId: string; lessonId: string; nonce: number } | null;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
 }
 
 type ScreenState =
@@ -95,6 +100,7 @@ const SUBJECT_CHIPS: Array<{ id: HgcSubjectCategory; label: string }> = [
   { id: 'history', label: 'تاريخ' },
   { id: 'geography', label: 'جغرافيا' },
   { id: 'civic', label: 'مدنية' },
+  { id: 'other', label: 'مواد أخرى' },
 ];
 
 const TERM_CHIPS: Array<{ id: TermNumber | 'all'; label: string }> = [
@@ -142,6 +148,8 @@ function getGameTheme(gameType: MemoryGameType, categoryFilter: HgcSubjectCatego
     subjectKind = 'geography';
   } else if (gameType === 'who_am_i') {
     subjectKind = categoryFilter === 'history' ? 'history' : 'civic';
+  } else if (categoryFilter === 'other') {
+    subjectKind = 'mixed';
   } else if (categoryFilter !== 'all') {
     subjectKind = categoryFilter;
   }
@@ -193,15 +201,25 @@ function getGameTheme(gameType: MemoryGameType, categoryFilter: HgcSubjectCatego
 export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
   profile,
   onPlayingChange,
+  initialLessonFocus = null,
+  onReviewLesson,
 }) => {
   const progress = useActiveProgress();
+  const repoRev = useLessonRepoRevision();
+  const darkMode = useAppStore((s) => s.darkMode);
   const aiGeneratedLessons = useAppStore((s) => s.aiGeneratedLessons);
   const recordGameRound = useAppStore((s) => s.recordGameRound);
   const resolveGameMissedItem = useAppStore((s) => s.resolveGameMissedItem);
 
   const studentSubjects = useMemo(
-    () => getSubjectsForStudent(profile.level, profile.grade, profile.stream),
-    [profile.level, profile.grade, profile.stream]
+    () =>
+      getEnrichedSubjectsForStudent(
+        getSubjectsForStudent(profile.level, profile.grade, profile.stream),
+        profile.level,
+        profile.grade,
+        profile.stream
+      ),
+    [profile.level, profile.grade, profile.stream, repoRev]
   );
 
   const studentHasRichHgc = useMemo(
@@ -210,7 +228,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
         subjects: studentSubjects,
         aiCache: aiGeneratedLessons,
       }).length > 0,
-    [studentSubjects, aiGeneratedLessons]
+    [studentSubjects, aiGeneratedLessons, repoRev]
   );
 
   const [scope, setScope] = useState<'student' | 'all_documented'>(
@@ -223,6 +241,24 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
   const [muted, setMuted] = useState(false);
   const [screen, setScreen] = useState<ScreenState>({ view: 'MENU' });
   const [notice, setNotice] = useState<string | null>(null);
+  const [gameLessonSource, setGameLessonSource] = useSubjectLessonSource(
+    profile.level,
+    profile.grade,
+    `games_${category}`
+  );
+
+  // Sync when launched directly from LessonStudio or ReviewTheater ("ألعاب هذا الدرس")
+  useEffect(() => {
+    if (!initialLessonFocus) return;
+    const subj = studentSubjects.find((s) => s.id === initialLessonFocus.subjectId);
+    const cat = subj ? classifyHgcSubject(subj) ?? 'other' : 'all';
+    setScope('student');
+    setCategory(cat);
+    setTerm('all');
+    setSelectedLessonIds([initialLessonFocus.lessonId]);
+    setScreen({ view: 'MENU' });
+    setNotice(null);
+  }, [initialLessonFocus, studentSubjects]);
 
   // Filter collapse (persisted) + scroll auto-fold sticky chip
   const [filterCollapsed, setFilterCollapsed] = useState<boolean>(() => {
@@ -295,19 +331,25 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     };
   }, [screen.view]);
 
+  const includeOtherSubjects =
+    category === 'other' || selectedLessonIds.length > 0 || gameLessonSource !== 'book';
+
   const activeSubjects = useMemo(() => {
     const base = scope === 'student' ? studentSubjects : getAllSubjects();
-    return base.filter((s) => classifyHgcSubject(s) !== null);
-  }, [scope, studentSubjects]);
+    return includeOtherSubjects
+      ? base
+      : base.filter((s) => classifyHgcSubject(s) !== null);
+  }, [scope, studentSubjects, includeOtherSubjects]);
 
-  // Total documented count for Source sheet subtitle
+  // Total documented count for Scope sheet subtitle
   const allDocumentedCount = useMemo(
     () =>
       collectHgcLessons({
         subjects: getAllSubjects().filter((s) => classifyHgcSubject(s) !== null),
         aiCache: aiGeneratedLessons,
+        preferredSource: gameLessonSource,
       }).length,
-    [aiGeneratedLessons]
+    [aiGeneratedLessons, gameLessonSource, repoRev]
   );
 
   // All lessons in the active scope (for plausible distractors / word bank pools)
@@ -316,8 +358,23 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
       collectHgcLessons({
         subjects: activeSubjects,
         aiCache: aiGeneratedLessons,
+        preferredSource: gameLessonSource,
+        level: scope === 'student' ? profile.level : undefined,
+        grade: scope === 'student' ? profile.grade : undefined,
+        stream: scope === 'student' ? profile.stream : undefined,
+        includeAllSubjects: includeOtherSubjects,
       }),
-    [activeSubjects, aiGeneratedLessons]
+    [
+      activeSubjects,
+      aiGeneratedLessons,
+      gameLessonSource,
+      scope,
+      profile.level,
+      profile.grade,
+      profile.stream,
+      includeOtherSubjects,
+      repoRev,
+    ]
   );
 
   // Filtered lessons according to category + term (used to populate the lesson selector)
@@ -326,10 +383,27 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
       collectHgcLessons({
         subjects: activeSubjects,
         aiCache: aiGeneratedLessons,
+        preferredSource: gameLessonSource,
+        level: scope === 'student' ? profile.level : undefined,
+        grade: scope === 'student' ? profile.grade : undefined,
+        stream: scope === 'student' ? profile.stream : undefined,
         category,
         term,
+        includeAllSubjects: includeOtherSubjects,
       }),
-    [activeSubjects, aiGeneratedLessons, category, term]
+    [
+      activeSubjects,
+      aiGeneratedLessons,
+      gameLessonSource,
+      scope,
+      profile.level,
+      profile.grade,
+      profile.stream,
+      category,
+      term,
+      includeOtherSubjects,
+      repoRev,
+    ]
   );
 
   // Final filtered lessons (supporting empty = all, or multi-select lesson IDs)
@@ -339,6 +413,11 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     const matching = termCategoryLessons.filter((e) => picked.has(e.lesson.id));
     return matching.length > 0 ? matching : termCategoryLessons;
   }, [termCategoryLessons, selectedLessonIds]);
+
+  const anySourceFallback = useMemo(
+    () => filteredLessons.some((e) => e.isFallback),
+    [filteredLessons]
+  );
 
   const civicStatusNote = useMemo(() => {
     const civicSubj = activeSubjects.find((s) => classifyHgcSubject(s) === 'civic');
@@ -446,7 +525,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     }
 
     if (gameType === 'who_am_i') {
-      const qs = generateWhoAmIQuestions(filteredLessons, poolLessons, difficulty);
+      const qs = generateWhoAmIQuestions(filteredLessons, poolLessons, difficulty, progress);
       if (qs.length === 0) {
         setNotice(
           category === 'civic'
@@ -484,7 +563,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     }
 
     if (gameType === 'memory_match') {
-      const pairs = generateMemoryMatchDeck(filteredLessons, difficulty);
+      const pairs = generateMemoryMatchDeck(filteredLessons, difficulty, progress);
       if (pairs.length < 3) {
         setNotice(
           category === 'civic'
@@ -503,7 +582,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     }
 
     if (gameType === 'fill_blank') {
-      const qs = generateFillBlankQuestions(filteredLessons, poolLessons, difficulty);
+      const qs = generateFillBlankQuestions(filteredLessons, poolLessons, difficulty, progress);
       if (qs.length === 0) {
         setNotice(
           category === 'civic'
@@ -522,7 +601,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
     }
 
     if (gameType === 'speed_tf') {
-      const qs = generateSpeedTfQuestions(filteredLessons, poolLessons, difficulty);
+      const qs = generateSpeedTfQuestions(filteredLessons, poolLessons, difficulty, progress);
       if (qs.length === 0) {
         setNotice(
           category === 'civic'
@@ -559,6 +638,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
       xpEarned: outcome.xpEarned,
       accuracy,
       subjectId: outcome.subjectId,
+      lessonIds: outcome.lessonIds,
       missedItems: outcome.mistakes.map((m) => ({
         id: m.id,
         gameType: m.gameType,
@@ -600,6 +680,13 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
   // ============================================================
   // Active Game / Summary / Smart Review Screens
   // ============================================================
+  const handleJumpToLesson = onReviewLesson
+    ? (subjectId: string, lessonId: string, hintText?: string) => {
+        voiceService.cancel();
+        onReviewLesson(subjectId, lessonId, hintText);
+      }
+    : undefined;
+
   if (screen.view === 'PLAYING') {
     const exitToMenu = () => {
       voiceService.cancel();
@@ -623,6 +710,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
             onToggleMute={toggleMute}
             onExit={exitToMenu}
             onFinish={handleGameFinish}
+            onReviewLesson={handleJumpToLesson}
           />
         )}
         {screen.payload.kind === 'who_am_i' && (
@@ -634,6 +722,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
             onToggleMute={toggleMute}
             onExit={exitToMenu}
             onFinish={handleGameFinish}
+            onReviewLesson={handleJumpToLesson}
           />
         )}
         {screen.payload.kind === 'map_challenge' && (
@@ -645,6 +734,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
             onToggleMute={toggleMute}
             onExit={exitToMenu}
             onFinish={handleGameFinish}
+            onReviewLesson={handleJumpToLesson}
           />
         )}
         {screen.payload.kind === 'memory_match' && (
@@ -667,6 +757,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
             onToggleMute={toggleMute}
             onExit={exitToMenu}
             onFinish={handleGameFinish}
+            onReviewLesson={handleJumpToLesson}
           />
         )}
         {screen.payload.kind === 'speed_tf' && (
@@ -678,6 +769,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
             onToggleMute={toggleMute}
             onExit={exitToMenu}
             onFinish={handleGameFinish}
+            onReviewLesson={handleJumpToLesson}
           />
         )}
       </>
@@ -692,6 +784,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
         onRetryMistakes={() => openSmartReviewFromOutcome(screen.outcome)}
         onOpenSmartReview={() => setScreen({ view: 'SMART_REVIEW', items: allMissedItems })}
         onBackToMenu={() => setScreen({ view: 'MENU' })}
+        onReviewLesson={handleJumpToLesson}
         dueReviewCount={allMissedItems.length}
       />
     );
@@ -714,6 +807,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
           voiceService.cancel();
           setScreen({ view: 'MENU' });
         }}
+        onReviewLesson={handleJumpToLesson}
       />
     );
   }
@@ -734,7 +828,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
           }`
         : `الدرس: ${selectedLessonIds.length} دروس محددة`;
 
-  const sourceButtonLabel = scope === 'student' ? 'المصدر: مستواي' : 'المصدر: الموثقة';
+  const sourceButtonLabel = scope === 'student' ? 'النطاق: مستواي' : 'النطاق: الموثقة';
 
   const openLessonPicker = () => {
     setDraftLessonIds(selectedLessonIds);
@@ -799,6 +893,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
               <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums">
                 {filteredLessons.length} درس
               </span>
+              <LocalAiToggleControl variant="inline" showBadge={false} />
               <button
                 type="button"
                 onClick={() => setMuted((m) => !m)}
@@ -840,6 +935,8 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
                 <Brain className="w-3.5 h-3.5" />
                 <span>أخطاء ({allMissedItems.length})</span>
               </button>
+
+              <LocalAiToggleControl variant="inline" hideBadgeOnXs />
 
               <button
                 type="button"
@@ -959,11 +1056,42 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
             </button>
           </div>
 
+          {/* Row 4b: Unified Lesson Source Selector (Book / Updated / AI) */}
+          <LessonSourceControl
+            compact
+            value={gameLessonSource}
+            onChange={(next) => {
+              setGameLessonSource(next);
+              setNotice(null);
+            }}
+            darkMode={darkMode}
+          />
+
           {/* Compact 12px summary line */}
           <p className="text-[12px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums leading-none pt-0.5">
             {filteredLessons.length} درساً جاهزاً · {progress.gamesCompleted ?? 0} جولات منجزة
           </p>
         </section>
+      )}
+
+      {(anySourceFallback || (filteredLessons.length === 0 && gameLessonSource !== 'book')) && (
+        <MissingSourceBanner
+          requestedSource={gameLessonSource}
+          actualSource={filteredLessons[0]?.actualSource}
+          onGenerateLesson={() =>
+            window.dispatchEvent(
+              new CustomEvent('farah-generator:open', {
+                detail: {
+                  level: profile.level,
+                  grade: profile.grade,
+                  stream: profile.stream,
+                  term: term === 'all' ? 1 : term,
+                },
+              })
+            )
+          }
+          darkMode={darkMode}
+        />
       )}
 
       {/* Honest Status Note for Civic Education or Empty Filter */}
@@ -1289,7 +1417,7 @@ export const MemoryGamesPage: React.FC<MemoryGamesPageProps> = ({
           >
             <div className="flex items-center justify-between gap-2">
               <h2 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
-                مصدر الدروس للألعاب
+                نطاق الدروس للألعاب
               </h2>
               <button
                 type="button"

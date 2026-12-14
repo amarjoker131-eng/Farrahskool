@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Award, CalendarDays, Clock, Flame, TrendingUp, Trophy } from 'lucide-react';
+import { Award, CalendarDays, Clock, Flame, Gamepad2, HelpCircle, TrendingUp, Trophy } from 'lucide-react';
 import { getSubjectsForStudent } from '../data/curriculumCatalog';
+import { getEnrichedSubjectsForStudent, useLessonRepoRevision } from '../services/lessonRepository';
 import { BADGES_CATALOG, getLevelFromXp, useActiveProgress, useAppStore } from '../store/useAppStore';
 import type { StudentProfile } from '../types/curriculum';
 
@@ -16,12 +17,19 @@ export const ProgressDashboard: React.FC<ProgressDashboardProps> = ({
   onOpenMistakes,
 }) => {
   const progress = useActiveProgress();
+  const repoRev = useLessonRepoRevision();
   const updateProfile = useAppStore((s) => s.updateProfile);
   const [examDateInput, setExamDateInput] = useState(profile.examDate ?? '');
 
   const subjects = useMemo(
-    () => getSubjectsForStudent(profile.level, profile.grade, profile.stream),
-    [profile.level, profile.grade, profile.stream]
+    () =>
+      getEnrichedSubjectsForStudent(
+        getSubjectsForStudent(profile.level, profile.grade, profile.stream),
+        profile.level,
+        profile.grade,
+        profile.stream
+      ),
+    [profile.level, profile.grade, profile.stream, repoRev]
   );
 
   const subjectStats = useMemo(() => {
@@ -32,12 +40,75 @@ export const ProgressDashboard: React.FC<ProgressDashboardProps> = ({
         ...(subj.lessonsByTerm?.[3] ?? []),
       ];
       const total = Math.max(lessons.length, 1);
+
+      let quizTotal = 0;
+      let quizCorrect = 0;
+      let gameRounds = 0;
+      let gameAccSum = 0;
+      let cardsTotal = 0;
+      let cardsReviewed = 0;
+      let lessonScoreSum = 0;
+
+      for (const l of lessons) {
+        const status = progress.lessonStatus[l.id];
+        const cardProg = progress.lessonCardProgress?.[l.id];
+        const lessonRatio =
+          status === 'mastered'
+            ? 1
+            : cardProg && cardProg.totalCards > 0
+              ? Math.min(0.85, (cardProg.maxCard + 1) / cardProg.totalCards)
+              : status === 'in_progress'
+                ? 0.4
+                : 0;
+
+        const qStat = progress.lessonQuizStats?.[l.id];
+        if (qStat && qStat.answered > 0) {
+          quizTotal += qStat.answered;
+          quizCorrect += qStat.correct;
+        }
+        const gStat = progress.lessonGameStats?.[l.id];
+        const gAvgAcc = gStat && gStat.rounds > 0 ? Math.round(gStat.totalAccuracy / gStat.rounds) : 0;
+        if (gStat && gStat.rounds > 0) {
+          gameRounds += gStat.rounds;
+          gameAccSum += gAvgAcc;
+        }
+
+        const fcs = l.flashcards ?? [];
+        cardsTotal += fcs.length;
+        for (const fc of fcs) {
+          if (progress.flashcardsSM2[fc.id]) cardsReviewed += 1;
+        }
+
+        const qRatio = qStat && qStat.answered > 0 ? qStat.correct / qStat.answered : null;
+        const gRatio = gStat && gStat.rounds > 0 ? gAvgAcc / 100 : null;
+        const fcRatio =
+          fcs.length > 0 ? fcs.filter((fc) => Boolean(progress.flashcardsSM2[fc.id])).length / fcs.length : null;
+
+        // Weighted mastery per lesson across active signals
+        let weight = 1;
+        let weighted = lessonRatio;
+        if (qRatio !== null) {
+          weighted += qRatio * 0.6;
+          weight += 0.6;
+        }
+        if (gRatio !== null) {
+          weighted += gRatio * 0.4;
+          weight += 0.4;
+        }
+        if (fcRatio !== null) {
+          weighted += fcRatio * 0.3;
+          weight += 0.3;
+        }
+        lessonScoreSum += weighted / weight;
+      }
+
       const mastered = lessons.filter((l) => progress.lessonStatus[l.id] === 'mastered').length;
-      const inProgress = lessons.filter((l) => progress.lessonStatus[l.id] === 'in_progress').length;
-      const pct = Math.round(((mastered + inProgress * 0.4) / total) * 100);
+      const pct = lessons.length > 0 ? Math.round((lessonScoreSum / total) * 100) : 0;
       const mistakesInSubj = Object.values(progress.mistakes).filter(
         (m) => m.subjectId === subj.id
       ).length;
+      const quizAccuracy = quizTotal > 0 ? Math.round((quizCorrect / quizTotal) * 100) : null;
+
       return {
         id: subj.id,
         name: subj.name,
@@ -46,13 +117,27 @@ export const ProgressDashboard: React.FC<ProgressDashboardProps> = ({
         pct: Math.min(100, pct),
         minutes: progress.subjectMinutes[subj.id] || 0,
         mistakes: mistakesInSubj,
+        quizAccuracy,
+        quizTotal,
+        gameRounds,
+        gameAvgBest: gameRounds > 0 ? Math.round(gameAccSum / Math.max(1, lessons.filter((l) => (progress.lessonGameStats?.[l.id]?.rounds ?? 0) > 0).length)) : null,
+        cardsReviewed,
+        cardsTotal,
       };
     });
   }, [subjects, progress]);
 
   const totalMastered = subjectStats.reduce((acc, s) => acc + s.mastered, 0);
   const totalLessons = subjectStats.reduce((acc, s) => acc + s.total, 0);
-  const overallPct = totalLessons > 0 ? Math.round((totalMastered / totalLessons) * 100) : 0;
+  const overallPct =
+    subjectStats.length > 0
+      ? Math.round(subjectStats.reduce((acc, s) => acc + s.pct, 0) / subjectStats.length)
+      : totalLessons > 0
+        ? Math.round((totalMastered / totalLessons) * 100)
+        : 0;
+  const totalQuizAnswered = subjectStats.reduce((acc, s) => acc + s.quizTotal, 0);
+  const totalGamesPlayed = progress.gamesCompleted ?? 0;
+  const totalCardsReviewed = Object.keys(progress.flashcardsSM2 ?? {}).length;
   const weakSubjects = subjectStats.filter((s) => s.mistakes > 0 || s.pct < 40);
 
   const daysUntilExam = useMemo(() => {
@@ -90,7 +175,7 @@ export const ProgressDashboard: React.FC<ProgressDashboardProps> = ({
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>نسبة الإتقان الكلية</span>
+            <span>نسبة الإتقان الموحّدة</span>
             <TrendingUp className="w-4 h-4 text-emerald-600" />
           </div>
           <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-2 tabular-nums">
@@ -110,31 +195,33 @@ export const ProgressDashboard: React.FC<ProgressDashboardProps> = ({
             {progress.xp}
           </p>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            المستوى {getLevelFromXp(progress.xp)}
+            المستوى {getLevelFromXp(progress.xp)} · {progress.streakDays} يوم استمرار
           </p>
         </div>
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>سلسلة الاستمرارية</span>
-            <Flame className="w-4 h-4 text-rose-500" />
+            <span>الاختبارات والألعاب</span>
+            <Gamepad2 className="w-4 h-4 text-indigo-500" />
           </div>
           <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-2 tabular-nums">
-            {progress.streakDays} أيام
+            {totalQuizAnswered + totalGamesPlayed}
           </p>
-          <p className="text-xs text-slate-500 mt-1">مواظبة يومية</p>
+          <p className="text-xs text-slate-500 mt-1 tabular-nums">
+            {totalQuizAnswered} سؤال · {totalGamesPlayed} جولة لعب
+          </p>
         </div>
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>وقت المراجعة</span>
+            <span>المراجعة والتركيز</span>
             <Clock className="w-4 h-4 text-sky-600" />
           </div>
           <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-2 tabular-nums">
             {progress.studyMinutes} د
           </p>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            {progress.pomodoroCompleted} جلسات بومودورو
+            {totalCardsReviewed} بطاقة SM-2 · {progress.pomodoroCompleted} بومودورو
           </p>
         </div>
       </section>
@@ -142,14 +229,34 @@ export const ProgressDashboard: React.FC<ProgressDashboardProps> = ({
       {/* Subject Mastery Chart + Weaknesses */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-          <h2 className="font-display text-lg font-bold">نسبة الإتقان حسب المادة</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-lg font-bold">نسبة الإتقان الموحّدة حسب المادة</h2>
+            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <Flame className="w-3.5 h-3.5 text-rose-500" />
+              دروس + اختبارات + ألعاب + بطاقات
+            </span>
+          </div>
           <div className="space-y-4">
             {subjectStats.map((s) => (
               <div key={s.id} className="space-y-1.5">
-                <div className="flex items-center justify-between text-sm">
+                <div className="flex items-center justify-between gap-2 text-sm">
                   <span className="font-bold text-slate-800 dark:text-slate-100">{s.name}</span>
-                  <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                    {s.pct}% · {s.minutes} د
+                  <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums flex items-center gap-2">
+                    {s.quizAccuracy !== null && (
+                      <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-300 font-bold">
+                        <HelpCircle className="w-3 h-3" />
+                        {s.quizAccuracy}%
+                      </span>
+                    )}
+                    {s.gameAvgBest !== null && (
+                      <span className="inline-flex items-center gap-0.5 text-indigo-700 dark:text-indigo-300 font-bold">
+                        <Gamepad2 className="w-3 h-3" />
+                        {s.gameAvgBest}%
+                      </span>
+                    )}
+                    <span>
+                      {s.pct}% · {s.minutes} د
+                    </span>
                   </span>
                 </div>
                 <div className="h-3 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">

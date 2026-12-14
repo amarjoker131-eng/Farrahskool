@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Brain, CheckCircle2, Eye, RotateCcw, Sparkles, XCircle } from 'lucide-react';
+import { BookOpen, Brain, CheckCircle2, Eye, RotateCcw, Sparkles, XCircle } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MEMORY_GAME_META } from '../../services/memoryGameGenerator';
 import { playGameSound } from '../../services/gameSound';
@@ -18,6 +18,7 @@ interface SmartReviewGameProps {
   onToggleMute: () => void;
   onResolveItem: (itemId: string, mastered: boolean) => void;
   onBack: () => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
 }
 
 export const SmartReviewGame: React.FC<SmartReviewGameProps> = ({
@@ -26,6 +27,7 @@ export const SmartReviewGame: React.FC<SmartReviewGameProps> = ({
   onToggleMute,
   onResolveItem,
   onBack,
+  onReviewLesson,
 }) => {
   const [queue] = useState<GameMissedItem[]>(items);
   const [idx, setIdx] = useState(0);
@@ -175,6 +177,20 @@ export const SmartReviewGame: React.FC<SmartReviewGameProps> = ({
                     <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                       {current.explanation}
                     </p>
+                  )}
+                  {onReviewLesson && (
+                    <div className="pt-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onReviewLesson(current.subjectId, current.lessonId, current.prompt)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/70"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>راجع الدرس</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 

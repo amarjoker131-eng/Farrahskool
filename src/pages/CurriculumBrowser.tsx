@@ -21,14 +21,24 @@ import {
   X,
 } from 'lucide-react';
 import {
-  getAllLessonsForStudent,
   getLevelLabel,
   getStreamLabel,
   getSubjectsForStudent,
-  resolveLessonWithCache,
 } from '../data/curriculumCatalog';
-import { generateAiLesson } from '../services/aiClient';
-import { getLevelFromXp, useActiveProgress, useAppStore } from '../store/useAppStore';
+import {
+  getEnrichedSubjectsForStudent,
+  getLessonsForSubjectTerm,
+  hasMeaningfulContent,
+  resolveLessonBySource,
+  useLessonRepoRevision,
+} from '../services/lessonRepository';
+import { AIOrchestrator } from '../services/AIOrchestrator';
+import {
+  getLevelFromXp,
+  useActiveProgress,
+  useAppStore,
+  useSubjectLessonSource,
+} from '../store/useAppStore';
 import type {
   CurriculumLesson,
   CurriculumSubject,
@@ -37,6 +47,12 @@ import type {
   TermNumber,
 } from '../types/curriculum';
 import { resolveSubjectTheme } from '../components/games/GameStageShell';
+import { OnlineUnavailableNotice } from '../components/LocalAiControls';
+import {
+  LessonSourceBadge,
+  LessonSourceControl,
+  MissingSourceBanner,
+} from '../components/LessonSourceControl';
 
 interface CurriculumBrowserProps {
   profile: StudentProfile;
@@ -73,8 +89,9 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
   onOpenSmartMistakes,
 }) => {
   const progress = useActiveProgress();
+  const repoRevision = useLessonRepoRevision();
   const {
-    aiGeneratedLessons,
+    darkMode,
     saveAiGeneratedLesson,
     toggleDownloadLesson,
     nightBeforeExamMode,
@@ -83,8 +100,14 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
   } = useAppStore();
 
   const subjects = useMemo(
-    () => getSubjectsForStudent(profile.level, profile.grade, profile.stream),
-    [profile.level, profile.grade, profile.stream]
+    () =>
+      getEnrichedSubjectsForStudent(
+        getSubjectsForStudent(profile.level, profile.grade, profile.stream),
+        profile.level,
+        profile.grade,
+        profile.stream
+      ),
+    [profile.level, profile.grade, profile.stream, repoRevision]
   );
 
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>(
@@ -92,12 +115,16 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
   );
   const [selectedTerm, setSelectedTerm] = useState<TermNumber>(1);
   const [generatingId, setGeneratingId] = useState<string | null>(null);
-  const [showCustomModal, setShowCustomModal] = useState(false);
-  const [customTitle, setCustomTitle] = useState('');
   const [aiError, setAiError] = useState('');
+  const [aiErrorNeedsSettings, setAiErrorNeedsSettings] = useState(false);
 
   const activeSubject = subjects.find((s) => s.id === selectedSubjectId) ?? subjects[0];
   const activeTheme = resolveSubjectTheme(activeSubject?.id, activeSubject?.name);
+  const [preferredSource, setPreferredSource] = useSubjectLessonSource(
+    profile.level,
+    profile.grade,
+    activeSubject?.id ?? 'general'
+  );
   const isPrimary = profile.level === 'primary';
   const mistakeCount = Object.keys(progress.mistakes).length;
   const studentLevel = getLevelFromXp(progress.xp);
@@ -105,47 +132,99 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
   const today = new Date().toISOString().slice(0, 10);
   const challengeDone = progress.dailyChallengeDate === today && progress.dailyChallengeDone;
 
-  const getLessonsForTerm = (subject: CurriculumSubject | undefined, term: TermNumber) => {
-    if (!subject) return [];
-    const base = subject.lessonsByTerm?.[term] ?? [];
-    const customForSubject = Object.values(aiGeneratedLessons).filter(
-      (l) =>
-        l.id.startsWith(`custom_${subject.id}_${term}_`) &&
-        !base.some((b) => b.id === l.id)
+  const openGeneratorModal = (lessonTitle?: string, lessonId?: string) => {
+    window.dispatchEvent(
+      new CustomEvent('farah-generator:open', {
+        detail: {
+          level: profile.level,
+          grade: profile.grade,
+          stream: profile.stream,
+          subjectId: activeSubject?.id,
+          subjectName: activeSubject?.name,
+          term: selectedTerm,
+          lessonId,
+          lessonTitle,
+        },
+      })
     );
-    return [...base, ...customForSubject].map((l) => resolveLessonWithCache(l, aiGeneratedLessons));
   };
 
-  const termCounts = useMemo(
-    () => ({
-      1: getLessonsForTerm(activeSubject, 1).length,
-      2: getLessonsForTerm(activeSubject, 2).length,
-      3: getLessonsForTerm(activeSubject, 3).length,
-    }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeSubject, aiGeneratedLessons]
-  );
+  const termCounts = useMemo(() => {
+    if (!activeSubject) return { 1: 0, 2: 0, 3: 0 };
+    return {
+      1: getLessonsForSubjectTerm({
+        subject: activeSubject,
+        term: 1,
+        level: profile.level,
+        grade: profile.grade,
+        stream: profile.stream,
+        preferredSource,
+      }).items.length,
+      2: getLessonsForSubjectTerm({
+        subject: activeSubject,
+        term: 2,
+        level: profile.level,
+        grade: profile.grade,
+        stream: profile.stream,
+        preferredSource,
+      }).items.length,
+      3: getLessonsForSubjectTerm({
+        subject: activeSubject,
+        term: 3,
+        level: profile.level,
+        grade: profile.grade,
+        stream: profile.stream,
+        preferredSource,
+      }).items.length,
+    };
+  }, [activeSubject, profile.level, profile.grade, profile.stream, preferredSource, repoRevision]);
 
-  const termLessons = useMemo(
-    () => getLessonsForTerm(activeSubject, selectedTerm),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeSubject, selectedTerm, aiGeneratedLessons]
-  );
+  const termData = useMemo(() => {
+    if (!activeSubject) {
+      return { items: [], anyFallback: false, missingRequestedCount: 0 };
+    }
+    return getLessonsForSubjectTerm({
+      subject: activeSubject,
+      term: selectedTerm,
+      level: profile.level,
+      grade: profile.grade,
+      stream: profile.stream,
+      preferredSource,
+    });
+  }, [activeSubject, selectedTerm, profile.level, profile.grade, profile.stream, preferredSource, repoRevision]);
 
-  // Resolve "تابع من حيث توقفت" lesson target
+  // Resolve "تابع من حيث توقفت" lesson target using unified repository
   const resumeTarget = useMemo(() => {
-    const all = getAllLessonsForStudent(
-      profile.level,
-      profile.grade,
-      profile.stream,
-      aiGeneratedLessons
-    );
+    const allEntries: Array<{ subject: CurriculumSubject; lesson: CurriculumLesson }> = [];
+    for (const subj of subjects) {
+      for (const t of [1, 2, 3] as TermNumber[]) {
+        for (const raw of subj.lessonsByTerm?.[t] ?? []) {
+          const resolved = resolveLessonBySource({
+            lessonId: raw.id,
+            baseLesson: raw,
+            preferredSource,
+            ctx: {
+              level: profile.level,
+              grade: profile.grade,
+              stream: profile.stream,
+              subjectId: subj.id,
+              subjectName: subj.name,
+              term: t,
+            },
+          });
+          if (resolved) {
+            allEntries.push({ subject: subj, lesson: resolved.lesson });
+          }
+        }
+      }
+    }
+
     const saved = progress.lastOpenedLesson;
     if (saved) {
-      const found = all.find(
+      const found = allEntries.find(
         (entry) => entry.subject.id === saved.subjectId && entry.lesson.id === saved.lessonId
       );
-      if (found && (found.lesson.hasFullContent || found.lesson.summary.length > 0)) {
+      if (found && hasMeaningfulContent(found.lesson)) {
         const cardState = progress.lessonCardProgress?.[found.lesson.id];
         return {
           ...found,
@@ -154,7 +233,7 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
         };
       }
     }
-    const firstReady = all.find((e) => e.lesson.hasFullContent || e.lesson.summary.length > 0);
+    const firstReady = allEntries.find((e) => hasMeaningfulContent(e.lesson));
     if (firstReady) {
       return {
         ...firstReady,
@@ -164,19 +243,21 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
     }
     return null;
   }, [
+    subjects,
+    preferredSource,
     profile.level,
     profile.grade,
     profile.stream,
-    aiGeneratedLessons,
     progress.lastOpenedLesson,
     progress.lessonCardProgress,
   ]);
 
   const handleGenerateAndOpen = async (subject: CurriculumSubject, lesson: CurriculumLesson) => {
     setAiError('');
+    setAiErrorNeedsSettings(false);
     setGeneratingId(lesson.id);
     try {
-      const generated = await generateAiLesson({
+      const generated = await AIOrchestrator.generateLesson({
         level: profile.level,
         grade: profile.grade,
         stream: profile.stream,
@@ -186,36 +267,21 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
         lessonTitle: lesson.title,
         language: subject.language,
       });
-      saveAiGeneratedLesson(generated);
+      saveAiGeneratedLesson(generated, {
+        level: profile.level,
+        grade: profile.grade,
+        subjectId: subject.id,
+        subjectName: subject.name,
+      });
       onOpenLesson(subject, generated, 0);
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'تعذر توليد الدرس حالياً.');
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setAiError(err instanceof Error ? err.message : 'تعذر توليد الدرس حالياً.');
+        setAiErrorNeedsSettings(AIOrchestrator.needsSettingsFromError(err));
+      }
     } finally {
       setGeneratingId(null);
     }
-  };
-
-  const handleCreateCustomLesson = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeSubject || !customTitle.trim()) return;
-    const id = `custom_${activeSubject.id}_${selectedTerm}_${Date.now()}`;
-    const stub: CurriculumLesson = {
-      id,
-      title: customTitle.trim(),
-      term: selectedTerm,
-      estimatedMinutes: 15,
-      objectives: [],
-      summary: [],
-      explanation: { intro: '', sections: [] },
-      mindMap: { id: 'root', label: customTitle.trim(), children: [] },
-      flashcards: [],
-      mnemonics: [],
-      quiz: [],
-      exercises: [],
-    };
-    setCustomTitle('');
-    setShowCustomModal(false);
-    await handleGenerateAndOpen(activeSubject, stub);
   };
 
   const getLessonProgressPct = (lesson: CurriculumLesson): number => {
@@ -306,13 +372,13 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
 
           <button
             type="button"
-            onClick={() => setShowCustomModal(true)}
-            title="توليد درس مخصص من الكتاب"
-            aria-label="إضافة درس مخصص"
+            onClick={() => openGeneratorModal()}
+            title="ولّد درساً بالذكاء الاصطناعي من الكتاب أو صورة صفحة"
+            aria-label="ولّد درساً"
             className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-bold min-h-[36px]"
           >
             <Plus className="w-4 h-4" />
-            <span className="hidden md:inline">درس مخصص</span>
+            <span className="hidden md:inline">ولّد درساً</span>
           </button>
         </div>
       </section>
@@ -426,10 +492,42 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
         </div>
       )}
 
-      {aiError && (
-        <div className="rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3.5 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-300">
-          {aiError}
+      {/* 5b. Lesson Source Selector (Book / Updated / AI) */}
+      {activeSubject && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-3 py-2.5 shadow-xs">
+          <LessonSourceControl
+            value={preferredSource}
+            onChange={setPreferredSource}
+            darkMode={darkMode}
+            label={`مصدر دروس ${activeSubject.name}`}
+          />
         </div>
+      )}
+
+      {termData.anyFallback && termData.items.length > 0 && (
+        <MissingSourceBanner
+          requestedSource={preferredSource}
+          actualSource={termData.items[0]?.actualSource}
+          message={
+            preferredSource === 'ai'
+              ? `بعض الدروس (${termData.missingRequestedCount}) لم تُولَّد بالذكاء الاصطناعي بعد؛ يُعرض أقرب مصدر متاح لها حالياً.`
+              : preferredSource === 'updated'
+                ? `بعض الدروس (${termData.missingRequestedCount}) لا تملك نسخة محدّثة بعد؛ يُعرض لها مصدر الكتاب أو الذكاء الاصطناعي.`
+                : undefined
+          }
+          onGenerateLesson={() => openGeneratorModal()}
+          darkMode={darkMode}
+        />
+      )}
+
+      {aiError && (
+        aiErrorNeedsSettings ? (
+          <OnlineUnavailableNotice message={aiError} />
+        ) : (
+          <div className="rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3.5 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-300">
+            {aiError}
+          </div>
+        )
       )}
 
       {activeSubject?.descriptionNote && (
@@ -439,7 +537,7 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
       )}
 
       {/* 6. Full-Height Single-Flow Lessons Grid (1 col <400px, 2 cols >=400px, 3 cols desktop) */}
-      {termLessons.length === 0 ? (
+      {termData.items.length === 0 ? (
         <div className="min-h-[240px] flex flex-col items-center justify-center text-center p-6 rounded-3xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 space-y-3">
           <BookOpen className="w-10 h-10 text-slate-400" />
           <p className="text-sm font-bold text-slate-700 dark:text-slate-200 max-w-md">
@@ -449,18 +547,19 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
           </p>
           <button
             type="button"
-            onClick={() => setShowCustomModal(true)}
+            onClick={() => openGeneratorModal()}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-emerald-600 text-white text-xs font-extrabold min-h-[42px]"
           >
-            <Plus className="w-4 h-4" />
-            <span>أضف درساً من الكتاب المدرسي</span>
+            <Sparkles className="w-4 h-4" />
+            <span>ولّد درساً من الكتاب المدرسي</span>
           </button>
         </div>
       ) : (
         <div className="grid grid-cols-1 min-[400px]:grid-cols-2 lg:grid-cols-3 gap-3 items-stretch">
-          {termLessons.map((lesson, idx) => {
+          {termData.items.map((resolvedItem, idx) => {
+            const lesson = resolvedItem.lesson;
             const status = progress.lessonStatus[lesson.id] ?? 'not_started';
-            const isReady = lesson.hasFullContent || lesson.summary.length > 0;
+            const isReady = hasMeaningfulContent(lesson);
             const isDownloaded = progress.downloadedLessonIds.includes(lesson.id);
             const isGenerating = generatingId === lesson.id;
             const pct = getLessonProgressPct(lesson);
@@ -506,7 +605,7 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
                 }`}
               >
                 <div className="h-full rounded-[14px] bg-white dark:bg-slate-900 p-3.5 flex flex-col justify-between gap-3">
-                  {/* Top Row: Colored Circular Lesson Number Badge + Secondary Tools */}
+                  {/* Top Row: Colored Circular Lesson Number Badge + Source Badge + Offline Save */}
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
@@ -522,11 +621,14 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
                           idx + 1
                         )}
                       </span>
-                      {lesson.unitTitle && (
-                        <span className="text-[11px] font-bold text-slate-400 dark:text-slate-500 truncate">
-                          {lesson.unitTitle}
-                        </span>
-                      )}
+                      <LessonSourceBadge
+                        source={resolvedItem.actualSource}
+                        version={lesson.version}
+                        updatedAt={lesson.updatedAt}
+                        approved={lesson.approved}
+                        compact
+                        darkMode={darkMode}
+                      />
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
@@ -558,9 +660,16 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
                   </div>
 
                   {/* Middle: Clear Title (Full in 1-col <400px, max 2 lines on wider) */}
-                  <h3 className="font-display font-extrabold text-sm sm:text-base text-slate-900 dark:text-white leading-snug min-[400px]:line-clamp-2 flex-1">
-                    {lesson.title}
-                  </h3>
+                  <div className="space-y-1 flex-1">
+                    <h3 className="font-display font-extrabold text-sm sm:text-base text-slate-900 dark:text-white leading-snug min-[400px]:line-clamp-2">
+                      {lesson.title}
+                    </h3>
+                    {lesson.unitTitle && (
+                      <p className="text-[11px] font-semibold text-slate-400 dark:text-slate-500 truncate">
+                        {lesson.unitTitle}
+                      </p>
+                    )}
+                  </div>
 
                   {/* Thin Progress Bar */}
                   <div className="space-y-1">
@@ -598,44 +707,6 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
               </div>
             );
           })}
-        </div>
-      )}
-
-      {/* Custom Lesson Generation Modal */}
-      {showCustomModal && activeSubject && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-3">
-          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-base font-extrabold text-slate-900 dark:text-white">
-                توليد درس من كتاب {activeSubject.name}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowCustomModal(false)}
-                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateCustomLesson} className="space-y-3">
-              <input
-                type="text"
-                value={customTitle}
-                onChange={(e) => setCustomTitle(e.target.value)}
-                placeholder="اكتب عنوان الدرس من الكتاب المدرسي..."
-                className="w-full rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 min-h-[48px]"
-                autoFocus
-              />
-              <button
-                type="submit"
-                disabled={!customTitle.trim() || Boolean(generatingId)}
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-emerald-600 text-white font-extrabold text-sm hover:bg-emerald-700 disabled:opacity-50 min-h-[48px]"
-              >
-                {generatingId ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                <span>توليد وفتح الدرس</span>
-              </button>
-            </form>
-          </div>
         </div>
       )}
     </div>

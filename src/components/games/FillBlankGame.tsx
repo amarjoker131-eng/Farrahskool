@@ -22,6 +22,7 @@ interface FillBlankGameProps {
   onToggleMute: () => void;
   onExit: () => void;
   onFinish: (outcome: GameRoundOutcome) => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
 }
 
 export const FillBlankGame: React.FC<FillBlankGameProps> = ({
@@ -31,6 +32,7 @@ export const FillBlankGame: React.FC<FillBlankGameProps> = ({
   onToggleMute,
   onExit,
   onFinish,
+  onReviewLesson,
 }) => {
   const [idx, setIdx] = useState(0);
   const [draftWord, setDraftWord] = useState<string | null>(null);
@@ -109,6 +111,7 @@ export const FillBlankGame: React.FC<FillBlankGameProps> = ({
       totalCount: questions.length,
       xpEarned: Math.max(10, correctCount * 7 + 5),
       subjectId: questions[0]?.subjectId,
+      lessonIds: Array.from(new Set(questions.map((q) => q.lessonId))),
       mistakes,
     });
   };
@@ -267,6 +270,11 @@ export const FillBlankGame: React.FC<FillBlankGameProps> = ({
         explanation={`${current.explanation}${current.sourcePage ? ` (ص ${current.sourcePage})` : ''}`}
         nextLabel={idx < questions.length - 1 ? 'التالي' : 'عرض النتيجة'}
         onNext={handleNext}
+        onReviewLesson={
+          onReviewLesson
+            ? () => onReviewLesson(current.subjectId, current.lessonId, current.correctAnswer)
+            : undefined
+        }
       />
     </GameStageShell>
   );

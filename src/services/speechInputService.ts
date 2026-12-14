@@ -1,8 +1,7 @@
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { SpeechRecognition } from '@capacitor-community/speech-recognition';
-import { isOnline, transcribeAudioWithGemini } from './aiService';
-import { speechQueue } from './speechQueue';
-import { voiceService } from './voiceService';
+import { AIOrchestrator } from './AIOrchestrator';
+import { isOnline } from './aiService';
 
 export interface SpeechInputCallbacks {
   language?: 'ar' | 'fr' | 'en';
@@ -93,8 +92,7 @@ export function getLangCandidates(lang: 'ar' | 'fr' | 'en' = 'ar'): string[] {
 }
 
 export function stopAllFarahSpeechBeforeMic(): void {
-  speechQueue.stop();
-  voiceService.cancel();
+  AIOrchestrator.stopAllSpeech();
 }
 
 export function stopListening(): void {
@@ -132,8 +130,8 @@ async function startMediaRecorderFallback(callbacks: SpeechInputCallbacks): Prom
     callbacks.onEnd?.();
     return;
   }
-  if (!isOnline()) {
-    callbacks.onError?.('التعرّف الصوتي غير متوفر بدون إنترنت على هذا الجهاز؛ يمكنك الكتابة مباشرة.');
+  if (!isOnline() || AIOrchestrator.getSnapshot().aiMode === 'local_only') {
+    callbacks.onError?.('التعرّف الصوتي عبر الإنترنت غير متاح في الوضع الحالي؛ يمكنك الكتابة مباشرة.');
     callbacks.onEnd?.();
     return;
   }
@@ -216,7 +214,7 @@ async function startMediaRecorderFallback(callbacks: SpeechInputCallbacks): Prom
     try {
       callbacks.onTranscribing?.(true);
       const base64 = await blobToBase64(blob);
-      const text = await transcribeAudioWithGemini({
+      const text = await AIOrchestrator.transcribeAudio({
         audioBase64: base64,
         mimeType: blob.type || 'audio/webm',
         language: callbacks.language ?? 'ar',

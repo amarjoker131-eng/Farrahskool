@@ -19,6 +19,7 @@ interface MapChallengeGameProps {
   onToggleMute: () => void;
   onExit: () => void;
   onFinish: (outcome: GameRoundOutcome) => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
 }
 
 export const MapChallengeGame: React.FC<MapChallengeGameProps> = ({
@@ -28,6 +29,7 @@ export const MapChallengeGame: React.FC<MapChallengeGameProps> = ({
   onToggleMute,
   onExit,
   onFinish,
+  onReviewLesson,
 }) => {
   const [mapIdx, setMapIdx] = useState(0);
   const [noLabelsMode, setNoLabelsMode] = useState(difficulty === 'hard');
@@ -112,6 +114,7 @@ export const MapChallengeGame: React.FC<MapChallengeGameProps> = ({
             totalCount: nextTotalSeen,
             xpEarned: Math.max(15, Math.round(nextScore / 3) + (noLabelsMode ? 15 : 5)),
             subjectId: currentMap.subjectId,
+            lessonIds: Array.from(new Set(rounds.map((r) => r.lessonId))),
             mistakes,
           });
         })();
@@ -268,7 +271,7 @@ export const MapChallengeGame: React.FC<MapChallengeGameProps> = ({
 
         {/* Pinned Compact Feedback Strip */}
         <div
-          className={`shrink-0 rounded-2xl border px-4 py-2.5 text-xs sm:text-sm font-bold min-h-[44px] flex items-center ${
+          className={`shrink-0 rounded-2xl border px-3.5 py-2 text-xs sm:text-sm font-bold min-h-[44px] flex items-center justify-between gap-2 ${
             feedback
               ? feedback.ok
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
@@ -276,9 +279,20 @@ export const MapChallengeGame: React.FC<MapChallengeGameProps> = ({
               : 'bg-white/85 dark:bg-slate-900/85 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
           }`}
         >
-          <span className="truncate">
+          <span className="truncate flex-1">
             {feedback?.text ?? `توجيه: ${currentMap.mapData.instructions}`}
           </span>
+          {feedback && !feedback.ok && onReviewLesson && currentTarget && (
+            <button
+              type="button"
+              onClick={() =>
+                onReviewLesson(currentMap.subjectId, currentMap.lessonId, currentTarget.name)
+              }
+              className="shrink-0 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-slate-800 text-rose-700 dark:text-rose-200 border border-rose-300 dark:border-rose-700 text-[11px] font-extrabold hover:bg-white"
+            >
+              راجع الدرس
+            </button>
+          )}
         </div>
       </div>
     </GameStageShell>

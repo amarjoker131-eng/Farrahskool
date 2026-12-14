@@ -1,5 +1,5 @@
 import React from 'react';
-import { Award, CheckCircle2, RotateCcw, Sparkles, Trophy, XCircle } from 'lucide-react';
+import { Award, BookOpen, CheckCircle2, RotateCcw, Sparkles, Trophy, XCircle } from 'lucide-react';
 import type { GameRoundOutcome } from './types';
 import { MEMORY_GAME_META } from '../../services/memoryGameGenerator';
 
@@ -9,6 +9,7 @@ interface RoundSummaryViewProps {
   onRetryMistakes: () => void;
   onOpenSmartReview: () => void;
   onBackToMenu: () => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
   dueReviewCount: number;
 }
 
@@ -18,6 +19,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
   onRetryMistakes,
   onOpenSmartReview,
   onBackToMenu,
+  onReviewLesson,
   dueReviewCount,
 }) => {
   const accuracy =
@@ -165,11 +167,25 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                   </div>
                 </div>
 
-                {m.explanation && (
-                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed pt-1">
-                    {m.explanation}
-                  </p>
-                )}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  {m.explanation ? (
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed flex-1 min-w-[180px]">
+                      {m.explanation}
+                    </p>
+                  ) : (
+                    <span />
+                  )}
+                  {onReviewLesson && (
+                    <button
+                      type="button"
+                      onClick={() => onReviewLesson(m.subjectId, m.lessonId, m.prompt)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-extrabold text-emerald-700 dark:text-emerald-300 hover:border-emerald-500 min-h-[36px] shrink-0"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      <span>راجع الدرس</span>
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

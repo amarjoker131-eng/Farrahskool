@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -8,11 +8,14 @@ import {
   UserCog,
 } from 'lucide-react';
 import { AccountSettingsModal } from './components/AccountSettingsModal';
+import { AiLessonGeneratorModal } from './components/AiLessonGeneratorModal';
 import { FarahAssistant } from './components/FarahAssistant';
 import { FarahSpeechBubble } from './components/FarahSpeechBubble';
+import { AiOrchestratorToast, LocalAiToggleControl } from './components/LocalAiControls';
 import { MissingArabicVoiceModal } from './components/MissingArabicVoiceModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { SplashScreen } from './components/SplashScreen';
+import { getAllSubjects, getSubjectsForStudent } from './data/curriculumCatalog';
 import { CurriculumBrowser } from './pages/CurriculumBrowser';
 import { LessonStudio } from './pages/LessonStudio';
 import { MemoryGamesPage } from './pages/MemoryGamesPage';
@@ -20,9 +23,21 @@ import { OnboardingPage } from './pages/OnboardingPage';
 import { PomodoroPage, SmartMistakeReviewPage } from './pages/PomodoroAndTools';
 import { ProgressDashboard } from './pages/ProgressDashboard';
 import { hydrateUserApiKey } from './services/aiKeyVault';
+import {
+  findRelevantCardIndex,
+  getEnrichedSubjectsForStudent,
+  resolveLessonBySource,
+  useLessonRepoRevision,
+} from './services/lessonRepository';
 import { voiceService } from './services/voiceService';
-import { useActiveProfile, useActiveProgress, useAppStore, useVoicePrefs } from './store/useAppStore';
-import type { CurriculumLesson, CurriculumSubject } from './types/curriculum';
+import {
+  useActiveProfile,
+  useActiveProgress,
+  useAppStore,
+  useSubjectLessonSource,
+  useVoicePrefs,
+} from './store/useAppStore';
+import type { CurriculumLesson, CurriculumSubject, TermNumber } from './types/curriculum';
 
 type ActiveRoute =
   | 'lessons'
@@ -50,6 +65,7 @@ export default function App() {
   } = useAppStore();
   const voicePrefs = useVoicePrefs();
 
+  const repoRev = useLessonRepoRevision();
   const [showSplash, setShowSplash] = useState(true);
   const canSkipSplashRef = useRef(hasOpenedBefore || Boolean(activeProfile));
   const [route, setRoute] = useState<ActiveRoute>('lessons');
@@ -58,9 +74,40 @@ export default function App() {
     lesson: CurriculumLesson;
     initialCard?: number;
   } | null>(null);
+  const [gamesInitialFocus, setGamesInitialFocus] = useState<{
+    subjectId: string;
+    lessonId: string;
+    nonce: number;
+  } | null>(null);
   const [activeCardTitle, setActiveCardTitle] = useState('');
   const [showAccountModal, setShowAccountModal] = useState(false);
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'ai_api' | 'content' | null>(null);
   const [isPlayingGame, setIsPlayingGame] = useState(false);
+
+  const [activeSubjectSource] = useSubjectLessonSource(
+    activeProfile?.level ?? 'middle',
+    activeProfile?.grade ?? 1,
+    activeLessonCtx?.subject.id ?? 'general'
+  );
+
+  const resolvedActiveLesson = useMemo(() => {
+    if (!activeLessonCtx || !activeProfile) return null;
+    void repoRev;
+    const res = resolveLessonBySource({
+      lessonId: activeLessonCtx.lesson.id,
+      baseLesson: activeLessonCtx.lesson,
+      preferredSource: activeSubjectSource,
+      ctx: {
+        level: activeProfile.level,
+        grade: activeProfile.grade,
+        stream: activeProfile.stream,
+        subjectId: activeLessonCtx.subject.id,
+        subjectName: activeLessonCtx.subject.name,
+        term: activeLessonCtx.lesson.term,
+      },
+    });
+    return res?.lesson ?? activeLessonCtx.lesson;
+  }, [activeLessonCtx, activeProfile, activeSubjectSource, repoRev]);
 
   const greetedProfileRef = useRef<string | null>(null);
 
@@ -68,6 +115,19 @@ export default function App() {
   useEffect(() => {
     voiceService.attachGlobalSpeechUnlock();
     void hydrateUserApiKey();
+  }, []);
+
+  // Allow any screen (e.g., Farah offline/no-key notice) to jump straight to AI & API or Content Settings
+  useEffect(() => {
+    const onOpenSettings = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ section?: 'ai_api' | 'content' }>).detail;
+      setSettingsFocusSection(detail?.section ?? 'ai_api');
+      setShowAccountModal(true);
+    };
+    window.addEventListener('farah-settings:open', onOpenSettings);
+    return () => {
+      window.removeEventListener('farah-settings:open', onOpenSettings);
+    };
   }, []);
 
   const handleSplashFinish = useCallback(() => {
@@ -194,7 +254,91 @@ export default function App() {
     lesson: CurriculumLesson,
     initialCard = 0
   ) => {
+    setIsPlayingGame(false);
     setActiveLessonCtx({ subject, lesson, initialCard });
+  };
+
+  const handleOpenLessonById = (
+    subjectId: string,
+    lessonId: string,
+    cardHintOrQuery?: number | string
+  ) => {
+    const studentSubjects = getEnrichedSubjectsForStudent(
+      getSubjectsForStudent(activeProfile.level, activeProfile.grade, activeProfile.stream),
+      activeProfile.level,
+      activeProfile.grade,
+      activeProfile.stream
+    );
+    const allSubjects = getEnrichedSubjectsForStudent(
+      getAllSubjects(),
+      activeProfile.level,
+      activeProfile.grade,
+      activeProfile.stream
+    );
+
+    const findLessonIn = (list: CurriculumSubject[]) => {
+      for (const subj of list) {
+        if (subjectId && subj.id !== subjectId) continue;
+        for (const t of [1, 2, 3] as TermNumber[]) {
+          const found = subj.lessonsByTerm[t]?.find((l) => l.id === lessonId);
+          if (found) return { subject: subj, lesson: found };
+        }
+      }
+      for (const subj of list) {
+        for (const t of [1, 2, 3] as TermNumber[]) {
+          const found = subj.lessonsByTerm[t]?.find((l) => l.id === lessonId);
+          if (found) return { subject: subj, lesson: found };
+        }
+      }
+      return null;
+    };
+
+    const match = findLessonIn(studentSubjects) ?? findLessonIn(allSubjects);
+    const targetSubj =
+      match?.subject ??
+      studentSubjects.find((s) => s.id === subjectId) ??
+      studentSubjects[0];
+    if (!targetSubj) return;
+
+    const preferredSource = useAppStore
+      .getState()
+      .getSubjectLessonSource(activeProfile.level, activeProfile.grade, targetSubj.id);
+
+    const resolved = resolveLessonBySource({
+      lessonId,
+      baseLesson: match?.lesson,
+      preferredSource,
+      ctx: {
+        level: activeProfile.level,
+        grade: activeProfile.grade,
+        stream: activeProfile.stream,
+        subjectId: targetSubj.id,
+        subjectName: targetSubj.name,
+        term: match?.lesson.term ?? 1,
+      },
+    });
+
+    const finalLesson = resolved?.lesson ?? match?.lesson;
+    if (!finalLesson) return;
+
+    const initialCard = findRelevantCardIndex(
+      finalLesson,
+      activeProfile.level,
+      cardHintOrQuery
+    );
+    setIsPlayingGame(false);
+    setActiveLessonCtx({ subject: targetSubj, lesson: finalLesson, initialCard });
+  };
+
+  const handlePlayGamesForLesson = (subject: CurriculumSubject, lesson: CurriculumLesson) => {
+    setActiveLessonCtx(null);
+    setActiveCardTitle('');
+    setGamesInitialFocus({
+      subjectId: subject.id,
+      lessonId: lesson.id,
+      nonce: Date.now(),
+    });
+    setRoute('games');
   };
 
   const navigate = (next: ActiveRoute) => {
@@ -278,11 +422,15 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Compact icon-only Account & Settings trigger */}
-          <div className="shrink-0">
+          {/* Zone 3: Local AI toggle + active source badge + Account & Settings trigger */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <LocalAiToggleControl variant="header" showBadge hideBadgeOnXs={false} />
             <button
               type="button"
-              onClick={() => setShowAccountModal(true)}
+              onClick={() => {
+                setSettingsFocusSection(null);
+                setShowAccountModal(true);
+              }}
               aria-label="إعدادات الحساب وتغيير المستوى"
               title="إعدادات الحساب وتغيير المستوى"
               className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 transition-opacity shrink-0"
@@ -294,30 +442,32 @@ export default function App() {
       </header>
       )}
 
-      {/* Account Switcher, New Account, Level Switcher & Display Settings Modal */}
-      {!hideChrome && (
-        <AccountSettingsModal
-          isOpen={showAccountModal}
-          activeProfile={activeProfile}
-          onClose={() => setShowAccountModal(false)}
-          onSwitchDone={() => {
-            setActiveLessonCtx(null);
-            setIsPlayingGame(false);
-          }}
-          onCreateNewAccount={() => {
-            setActiveLessonCtx(null);
-            setRoute('profile_create');
-          }}
-          onEditFullProfile={() => {
-            setActiveLessonCtx(null);
-            setRoute('profile_edit');
-          }}
-          onManageAccounts={() => {
-            setActiveLessonCtx(null);
-            setRoute('profile_switch');
-          }}
-        />
-      )}
+      {/* Account Switcher, New Account, Level Switcher & AI/API Settings Modal (available on all screens) */}
+      <AccountSettingsModal
+        isOpen={showAccountModal}
+        activeProfile={activeProfile}
+        initialFocusSection={settingsFocusSection}
+        onClose={() => {
+          setShowAccountModal(false);
+          setSettingsFocusSection(null);
+        }}
+        onSwitchDone={() => {
+          setActiveLessonCtx(null);
+          setIsPlayingGame(false);
+        }}
+        onCreateNewAccount={() => {
+          setActiveLessonCtx(null);
+          setRoute('profile_create');
+        }}
+        onEditFullProfile={() => {
+          setActiveLessonCtx(null);
+          setRoute('profile_edit');
+        }}
+        onManageAccounts={() => {
+          setActiveLessonCtx(null);
+          setRoute('profile_switch');
+        }}
+      />
 
       {/* Main Content Container (Single Document Scroll) */}
       <main
@@ -341,6 +491,7 @@ export default function App() {
             }}
             onOpenMistakes={() => navigate('mistakes')}
             onActiveCardChange={setActiveCardTitle}
+            onPlayGamesForLesson={handlePlayGamesForLesson}
           />
         ) : route === 'lessons' ? (
           <CurriculumBrowser
@@ -354,6 +505,8 @@ export default function App() {
             key={`${activeProfile.id}-${activeProfile.level}-${activeProfile.grade}-${activeProfile.stream ?? ''}`}
             profile={activeProfile}
             onPlayingChange={setIsPlayingGame}
+            initialLessonFocus={gamesInitialFocus}
+            onReviewLesson={handleOpenLessonById}
           />
         ) : route === 'progress' ? (
           <ProgressDashboard
@@ -364,7 +517,10 @@ export default function App() {
         ) : route === 'pomodoro' ? (
           <PomodoroPage profile={activeProfile} />
         ) : (
-          <SmartMistakeReviewPage onBack={() => navigate('lessons')} />
+          <SmartMistakeReviewPage
+            onBack={() => navigate('lessons')}
+            onReviewLesson={handleOpenLessonById}
+          />
         )}
       </main>
 
@@ -436,12 +592,20 @@ export default function App() {
         <FarahAssistant
           profile={activeProfile}
           subject={activeLessonCtx?.subject}
-          lesson={activeLessonCtx?.lesson}
+          lesson={resolvedActiveLesson ?? activeLessonCtx?.lesson}
           cardTitle={activeLessonCtx ? activeCardTitle : undefined}
           mistakes={Object.values(progress.mistakes)}
         />
       )}
+      <AiLessonGeneratorModal
+        profile={activeProfile}
+        onOpenGeneratedLesson={(subj, lsn) => {
+          setIsPlayingGame(false);
+          setActiveLessonCtx({ subject: subj, lesson: lsn, initialCard: 0 });
+        }}
+      />
       <FarahSpeechBubble />
+      <AiOrchestratorToast />
       <MissingArabicVoiceModal readyToCheck={!showSplash} />
       {splashOverlay}
     </div>

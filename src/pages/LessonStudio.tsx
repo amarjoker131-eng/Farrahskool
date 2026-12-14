@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  Gamepad2,
   HelpCircle,
   Layers,
   Loader2,
@@ -18,11 +19,18 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { simplifyLessonText } from '../services/aiClient';
+import { AIOrchestrator, useAiOrchestrator } from '../services/AIOrchestrator';
 import { buildLessonCards, type LessonCardData } from '../services/lessonCardBuilder';
+import {
+  promoteAiLessonToUpdated,
+  resolveLessonBySource,
+  useLessonRepoRevision,
+} from '../services/lessonRepository';
 import { isSpeechSupported, speakLessonText, stopSpeaking } from '../services/tts';
 import { useVoiceEncouragement } from '../hooks/useVoiceEncouragement';
-import { useActiveProgress, useAppStore } from '../store/useAppStore';
+import { LocalAiToggleControl, OnlineUnavailableNotice } from '../components/LocalAiControls';
+import { LessonSourceBadge, LessonSourceControl } from '../components/LessonSourceControl';
+import { useActiveProgress, useAppStore, useSubjectLessonSource } from '../store/useAppStore';
 import type {
   CurriculumLesson,
   CurriculumSubject,
@@ -52,6 +60,7 @@ interface LessonStudioProps {
   onBack: () => void;
   onOpenMistakes?: () => void;
   onActiveCardChange?: (cardTitle: string) => void;
+  onPlayGamesForLesson?: (subject: CurriculumSubject, lesson: CurriculumLesson) => void;
 }
 
 export const LessonStudio: React.FC<LessonStudioProps> = ({
@@ -62,15 +71,43 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
   onBack,
   onOpenMistakes,
   onActiveCardChange,
+  onPlayGamesForLesson,
 }) => {
   const progress = useActiveProgress();
+  const repoRev = useLessonRepoRevision();
+  const darkMode = useAppStore((s) => s.darkMode);
   const {
     setLessonStatus,
     nightBeforeExamMode,
     addXp,
     updateLessonCardProgress,
   } = useAppStore();
+  const [preferredSource, setPreferredSource] = useSubjectLessonSource(
+    profile.level,
+    profile.grade,
+    subject.id
+  );
   const { encourageEvent } = useVoiceEncouragement();
+
+  const resolvedResult = useMemo(
+    () =>
+      resolveLessonBySource({
+        lessonId: lesson.id,
+        baseLesson: lesson,
+        preferredSource,
+        ctx: {
+          level: profile.level,
+          grade: profile.grade,
+          stream: profile.stream,
+          subjectId: subject.id,
+          subjectName: subject.name,
+          term: lesson.term,
+        },
+      }),
+    [lesson, preferredSource, profile.level, profile.grade, profile.stream, subject.id, subject.name, repoRev]
+  );
+
+  const activeLesson = resolvedResult?.lesson ?? lesson;
 
   const theme = useMemo(
     () => resolveSubjectTheme(subject.id, subject.name),
@@ -78,8 +115,8 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
   );
 
   const cards = useMemo(
-    () => buildLessonCards(lesson, profile.level),
-    [lesson, profile.level]
+    () => buildLessonCards(activeLesson, profile.level),
+    [activeLesson, profile.level]
   );
 
   const [studioMode, setStudioMode] = useState<'lesson' | 'review'>(() =>
@@ -93,6 +130,12 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
     Math.max(0, Math.min(initialCardIndex, Math.max(0, cards.length - 1)))
   );
   const [slideDir, setSlideDir] = useState<1 | -1>(1);
+  const [showSourceBar, setShowSourceBar] = useState(false);
+
+  // Sync cardIdx when jumping directly to a card from Review / Games / Mistakes
+  useEffect(() => {
+    setCardIdx(Math.max(0, Math.min(initialCardIndex, Math.max(0, cards.length - 1))));
+  }, [activeLesson.id, initialCardIndex, cards.length]);
 
   // Interactive card & bottom sheet states
   const [activeTermSheet, setActiveTermSheet] = useState<KeyTermEntry | null>(null);
@@ -105,12 +148,17 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
   // Simplify AI on explanation cards
   const [simplifiedMap, setSimplifiedMap] = useState<Record<string, string>>({});
   const [simplifyingId, setSimplifyingId] = useState<string | null>(null);
+  const [simplifyError, setSimplifyError] = useState<{
+    text: string;
+    needsSettings?: boolean;
+  } | null>(null);
 
   // Audio TTS & celebration
   const [speaking, setSpeaking] = useState(false);
   const [reviewSpeechText, setReviewSpeechText] = useState('');
   const [showBookModal, setShowBookModal] = useState(false);
   const [showConfetti, setShowConfetti] = useState(false);
+  const orchestrator = useAiOrchestrator();
 
   // Scroll fade shadow detection inside current lesson card
   const cardScrollRef = useRef<HTMLDivElement | null>(null);
@@ -119,7 +167,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
   // Swipe gesture tracking (horizontal swipe triggers RTL slide; vertical scroll works freely)
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  const status = progress.lessonStatus[lesson.id] ?? 'not_started';
+  const status = progress.lessonStatus[activeLesson.id] ?? 'not_started';
   const isPrimary = profile.level === 'primary';
   const isHigh = profile.level === 'high';
 
@@ -128,16 +176,20 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
   // Auto-save lesson card progress & notify Farah assistant of current card
   useEffect(() => {
     if (cards.length > 0) {
-      updateLessonCardProgress(subject.id, lesson.id, cardIdx, cards.length);
+      updateLessonCardProgress(subject.id, activeLesson.id, cardIdx, cards.length);
     }
     onActiveCardChange?.(currentCard?.title ?? '');
-  }, [subject.id, lesson.id, cardIdx, cards.length, updateLessonCardProgress, currentCard?.title, onActiveCardChange]);
+  }, [subject.id, activeLesson.id, cardIdx, cards.length, updateLessonCardProgress, currentCard?.title, onActiveCardChange]);
 
   useEffect(() => {
+    const unsubStop = AIOrchestrator.registerAudioStopper(() => {
+      setSpeaking(false);
+    });
     return () => {
+      unsubStop();
       stopSpeaking();
     };
-  }, [lesson.id]);
+  }, [activeLesson.id]);
 
   // Recalculate bottom scroll fade indicator when card content changes
   const checkScrollOverflow = useCallback(() => {
@@ -176,12 +228,12 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
       setSpeaking(false);
       return;
     }
-    if (!isSpeechSupported()) return;
+    if (!isSpeechSupported() || !AIOrchestrator.canUseLocalVoice()) return;
 
     const text =
       studioMode === 'lesson'
-        ? currentCard?.speechText || lesson.title
-        : reviewSpeechText || `${lesson.title}. ${lesson.summary.join('. ')}`;
+        ? currentCard?.speechText || activeLesson.title
+        : reviewSpeechText || `${activeLesson.title}. ${activeLesson.summary.join('. ')}`;
 
     setSpeaking(true);
     speakLessonText(
@@ -195,19 +247,27 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
 
   const handleSimplifyCard = async (card: LessonCardData) => {
     if (simplifyingId) return;
+    setSimplifyError(null);
     setSimplifyingId(card.id);
     try {
       const sourceText = [...(card.paragraphs ?? []), card.exampleBox ?? ''].filter(Boolean).join('\n');
-      const res = await simplifyLessonText({
+      const res = await AIOrchestrator.simplifyLessonText({
         level: profile.level,
         grade: profile.grade,
         subjectName: subject.name,
-        lessonTitle: `${lesson.title} — ${card.title}`,
+        lessonTitle: `${activeLesson.title} — ${card.title}`,
         currentText: sourceText,
         stepDepth: 1,
       });
       setSimplifiedMap((prev) => ({ ...prev, [card.id]: res }));
       addXp(5, subject.id, 1);
+    } catch (err) {
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setSimplifyError({
+          text: err instanceof Error ? err.message : 'تعذر تبسيط الفقرة حالياً.',
+          needsSettings: AIOrchestrator.needsSettingsFromError(err),
+        });
+      }
     } finally {
       setSimplifyingId(null);
     }
@@ -215,7 +275,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
 
   const handleMarkMastered = () => {
     const next = status === 'mastered' ? 'in_progress' : 'mastered';
-    setLessonStatus(lesson.id, next);
+    setLessonStatus(activeLesson.id, next);
     if (next === 'mastered') {
       setShowConfetti(true);
       window.setTimeout(() => setShowConfetti(false), 1200);
@@ -305,7 +365,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
         {/* Lesson Title & Colored Progress Track */}
         <div className="flex-1 min-w-0 max-w-md flex flex-col gap-1">
           <div className="flex items-center justify-between gap-2 text-[11px] font-extrabold text-slate-700 dark:text-slate-200">
-            <span className="truncate">{lesson.title}</span>
+            <span className="truncate">{activeLesson.title}</span>
             {studioMode === 'lesson' && (
               <span className="shrink-0 tabular-nums text-slate-500 dark:text-slate-400">
                 بطاقة {cardIdx + 1}/{cards.length}
@@ -355,7 +415,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
             </button>
           </div>
 
-          {lesson.pdfUrl && (
+          {activeLesson.pdfUrl && (
             <button
               type="button"
               onClick={() => setShowBookModal(true)}
@@ -367,12 +427,21 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
             </button>
           )}
 
+          <LocalAiToggleControl variant="inline" hideBadgeOnXs />
+
           <button
             type="button"
             onClick={handleToggleSpeech}
-            title={speaking ? 'إيقاف القراءة الصوتية' : 'استماع للبطاقة الحالية'}
+            disabled={!orchestrator.localEnabled && !speaking}
+            title={
+              !orchestrator.localEnabled
+                ? 'صوت الجهاز متوقف (تم إيقاف الذكاء المحلي)'
+                : speaking
+                  ? 'إيقاف القراءة الصوتية'
+                  : 'استماع للبطاقة الحالية'
+            }
             aria-label={speaking ? 'إيقاف الصوت' : 'تشغيل الصوت'}
-            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors ${
+            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors disabled:opacity-45 ${
               speaking
                 ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300'
                 : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -383,15 +452,95 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
         </div>
       </header>
 
+      {/* Compact Source Info Strip (Toggles 3-segment switcher cleanly without crowding 100dvh stage) */}
+      <div className="relative z-10 shrink-0 max-w-3xl w-full mx-auto px-3 sm:px-5 pt-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <LessonSourceBadge
+              source={resolvedResult?.actualSource ?? activeLesson.source}
+              version={activeLesson.version}
+              updatedAt={activeLesson.updatedAt}
+              approved={activeLesson.approved}
+              darkMode={darkMode}
+            />
+            {resolvedResult?.isFallback && (
+              <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 truncate">
+                · أقرب مصدر متاح
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {resolvedResult?.actualSource === 'ai' && !activeLesson.approved && (
+              <button
+                type="button"
+                onClick={() => {
+                  promoteAiLessonToUpdated(activeLesson.id);
+                  setPreferredSource('updated');
+                }}
+                className="px-2 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700"
+              >
+                اعتماد كمحدّث
+              </button>
+            )}
+            {resolvedResult?.isFallback && preferredSource === 'ai' && (
+              <button
+                type="button"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent('farah-generator:open', {
+                      detail: {
+                        level: profile.level,
+                        grade: profile.grade,
+                        stream: profile.stream,
+                        subjectId: subject.id,
+                        subjectName: subject.name,
+                        term: activeLesson.term,
+                        lessonId: activeLesson.id,
+                        lessonTitle: activeLesson.title,
+                      },
+                    })
+                  )
+                }
+                className="px-2 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-700"
+              >
+                ولّد هذا الدرس
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowSourceBar((v) => !v)}
+              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200"
+            >
+              {showSourceBar ? 'إخفاء المصدر' : 'تغيير المصدر'}
+            </button>
+          </div>
+        </div>
+
+        {showSourceBar && (
+          <div className="mt-1.5">
+            <LessonSourceControl
+              compact
+              value={preferredSource}
+              onChange={(next) => {
+                setPreferredSource(next);
+                setShowSourceBar(false);
+              }}
+              darkMode={darkMode}
+            />
+          </div>
+        )}
+      </div>
+
       {/* =====================================================================
        * ZONE 2 + ZONE 3
        * ===================================================================*/}
       {studioMode === 'review' ? (
-        <div className="relative z-10 flex-1 min-h-0 w-full max-w-3xl mx-auto px-3 sm:px-5 py-2.5 flex flex-col overflow-hidden">
+        <div className="relative z-10 flex-1 min-h-0 w-full max-w-3xl mx-auto px-3 sm:px-5 py-2 flex flex-col overflow-hidden">
           <ReviewTheater
             profile={profile}
             subject={subject}
-            lesson={lesson}
+            lesson={activeLesson}
             theme={theme}
             activeMode={reviewMode}
             onChangeMode={setReviewMode}
@@ -401,16 +550,23 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
               onOpenMistakes?.();
             }}
             onSpeechTextChange={setReviewSpeechText}
+            onReviewLessonCard={(targetIdx) => {
+              setCardIdx(Math.max(0, Math.min(targetIdx, Math.max(0, cards.length - 1))));
+              setStudioMode('lesson');
+            }}
+            onPlayGamesForLesson={
+              onPlayGamesForLesson ? () => onPlayGamesForLesson(subject, activeLesson) : undefined
+            }
           />
         </div>
       ) : (
         <>
           {/* High School Calm Stats Strip / Primary Companion Strip */}
           {isHigh && (
-            <div className="relative z-10 shrink-0 max-w-3xl w-full mx-auto px-3 sm:px-5 pt-2">
+            <div className="relative z-10 shrink-0 max-w-3xl w-full mx-auto px-3 sm:px-5 pt-1.5">
               <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400 bg-white/75 dark:bg-slate-900/75 rounded-xl border border-slate-200/80 dark:border-slate-800 px-3 py-1.5 tabular-nums">
                 <span>
-                  {subject.name} · الفصل {lesson.term} · {lesson.estimatedMinutes} دقيقة
+                  {subject.name} · الفصل {activeLesson.term} · {activeLesson.estimatedMinutes} دقيقة
                 </span>
                 <span className={theme.accentText}>
                   إتقان: {status === 'mastered' ? '100%' : `${cardPct}%`}
@@ -504,7 +660,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
                                   <div className={`text-slate-800 dark:text-slate-100 ${cardBodyClamp}`}>
                                     <HighlightedText
                                       text={b}
-                                      keyTerms={lesson.keyTerms}
+                                      keyTerms={activeLesson.keyTerms}
                                       onTermClick={setActiveTermSheet}
                                     />
                                   </div>
@@ -523,7 +679,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
                                 >
                                   <HighlightedText
                                     text={p}
-                                    keyTerms={lesson.keyTerms}
+                                    keyTerms={activeLesson.keyTerms}
                                     onTermClick={setActiveTermSheet}
                                   />
                                 </div>
@@ -536,7 +692,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
                                   </strong>
                                   <HighlightedText
                                     text={currentCard.exampleBox}
-                                    keyTerms={lesson.keyTerms}
+                                    keyTerms={activeLesson.keyTerms}
                                     onTermClick={setActiveTermSheet}
                                   />
                                 </div>
@@ -580,6 +736,15 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
                                     <span>اسأل فرح بالصوت</span>
                                   </button>
                                 </div>
+                              )}
+                              {simplifyError && (
+                                simplifyError.needsSettings ? (
+                                  <OnlineUnavailableNotice message={simplifyError.text} />
+                                ) : (
+                                  <p className="text-xs font-bold text-rose-600 dark:text-rose-300">
+                                    {simplifyError.text}
+                                  </p>
+                                )
                               )}
                             </div>
                           )}
@@ -745,7 +910,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
                           {/* Visual Diagrams Card */}
                           {currentCard.kind === 'visuals' && currentCard.visualNote && (
                             <VisualDiagrams
-                              lessonId={lesson.id}
+                              lessonId={activeLesson.id}
                               visualNotes={[currentCard.visualNote]}
                             />
                           )}
@@ -830,7 +995,7 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
                                 </div>
                               )}
 
-                              {/* Direct Jump Actions to Review Modes */}
+                              {/* Direct Jump Actions to Review Modes, Games & Farah */}
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                                 <button
                                   type="button"
@@ -854,6 +1019,32 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
                                 >
                                   <HelpCircle className="w-4 h-4" />
                                   <span>ابدأ الاختبار السريع</span>
+                                </button>
+
+                                {onPlayGamesForLesson && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onPlayGamesForLesson(subject, activeLesson)}
+                                    className="inline-flex items-center justify-center gap-2 py-3 px-4 rounded-2xl border-2 border-indigo-400 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 font-extrabold text-xs sm:text-sm min-h-[48px]"
+                                  >
+                                    <Gamepad2 className="w-4 h-4" />
+                                    <span>ألعاب هذا الدرس</span>
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openFarahAssistant({
+                                      mode: 'chat',
+                                      prompt: `يا فرح، راجعي معي أهم نقاط درس «${activeLesson.title}» واطرحي عليّ سؤالاً تطبيقياً.`,
+                                      autoSubmit: true,
+                                    })
+                                  }
+                                  className="inline-flex items-center justify-center gap-2 py-3 px-4 rounded-2xl border-2 border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 font-extrabold text-xs sm:text-sm min-h-[48px]"
+                                >
+                                  <Sparkles className="w-4 h-4" />
+                                  <span>اسأل فرح عن الدرس</span>
                                 </button>
                               </div>
 
@@ -1048,17 +1239,17 @@ export const LessonStudio: React.FC<LessonStudioProps> = ({
       </AnimatePresence>
 
       {/* Textbook PDF Modal */}
-      {lesson.pdfUrl && (
+      {activeLesson.pdfUrl && (
         <TextbookViewerModal
           isOpen={showBookModal}
           onClose={() => setShowBookModal(false)}
-          lessonTitle={lesson.title}
-          pdfUrl={lesson.pdfUrl}
-          initialPdfPage={lesson.pdfPage ?? 1}
-          maxPages={lesson.pdfMaxPages}
-          downloadFileName={lesson.pdfDownloadName}
-          sourcePage={lesson.sourcePage}
-          missingPagesNote={lesson.missingPagesNote}
+          lessonTitle={activeLesson.title}
+          pdfUrl={activeLesson.pdfUrl}
+          initialPdfPage={activeLesson.pdfPage ?? 1}
+          maxPages={activeLesson.pdfMaxPages}
+          downloadFileName={activeLesson.pdfDownloadName}
+          sourcePage={activeLesson.sourcePage}
+          missingPagesNote={activeLesson.missingPagesNote}
         />
       )}
     </div>

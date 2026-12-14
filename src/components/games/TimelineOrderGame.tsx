@@ -20,6 +20,7 @@ interface TimelineOrderGameProps {
   onToggleMute: () => void;
   onExit: () => void;
   onFinish: (outcome: GameRoundOutcome) => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
 }
 
 export const TimelineOrderGame: React.FC<TimelineOrderGameProps> = ({
@@ -29,6 +30,7 @@ export const TimelineOrderGame: React.FC<TimelineOrderGameProps> = ({
   onToggleMute,
   onExit,
   onFinish,
+  onReviewLesson,
 }) => {
   const initialTray = useMemo(() => {
     let arr = shuffleArray(round.correctItems);
@@ -164,6 +166,7 @@ export const TimelineOrderGame: React.FC<TimelineOrderGameProps> = ({
       totalCount: slotCount,
       xpEarned: Math.max(10, correctPositions * 8 + (mistakes.length === 0 ? 15 : 0)),
       subjectId: round.subjectId,
+      lessonIds: Array.from(new Set(round.correctItems.map((c) => c.lessonId))),
       mistakes,
     });
   };
@@ -360,6 +363,18 @@ export const TimelineOrderGame: React.FC<TimelineOrderGameProps> = ({
         }
         nextLabel="عرض النتيجة والتصحيح"
         onNext={() => pendingOutcome && onFinish(pendingOutcome)}
+        onReviewLesson={
+          onReviewLesson
+            ? () => {
+                const target = pendingOutcome?.mistakes[0];
+                onReviewLesson(
+                  target?.subjectId ?? round.subjectId,
+                  target?.lessonId ?? round.lessonId,
+                  target?.prompt ?? round.roundTitle
+                );
+              }
+            : undefined
+        }
       />
     </GameStageShell>
   );

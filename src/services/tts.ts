@@ -1,18 +1,12 @@
-import { Capacitor } from '@capacitor/core';
-import { QueueStrategy, TextToSpeech } from '@capacitor-community/text-to-speech';
+import { AIOrchestrator } from './AIOrchestrator';
 import { voiceService } from './voiceService';
 
 export function isSpeechSupported(): boolean {
-  try {
-    if (Capacitor.isNativePlatform()) return true;
-  } catch {
-    // Ignore
-  }
-  return typeof window !== 'undefined' && 'speechSynthesis' in window;
+  return voiceService.isSupported();
 }
 
 export function stopSpeaking(): void {
-  voiceService.cancel();
+  AIOrchestrator.stopAllSpeech();
 }
 
 export function speakLessonText(
@@ -27,7 +21,11 @@ export function speakLessonText(
     return false;
   }
 
-  voiceService.cancel();
+  // Respect Single Responder: local reading is a local voice capability
+  if (!AIOrchestrator.canUseLocalVoice()) {
+    onError?.();
+    return false;
+  }
 
   // Strip LaTeX dollar signs and common commands for cleaner audio reading
   const cleaned = text
@@ -45,66 +43,30 @@ export function speakLessonText(
     .replace(/\s+/g, ' ')
     .trim();
 
-  const langMap = {
-    ar: 'ar-SA',
-    fr: 'fr-FR',
-    en: 'en-US',
-  };
-
-  try {
-    if (Capacitor.isNativePlatform()) {
-      void (async () => {
-        try {
-          await TextToSpeech.stop().catch(() => {});
-          let targetLang = langMap[lang];
-          if (lang === 'ar') {
-            const dz = await TextToSpeech.isLanguageSupported({ lang: 'ar-DZ' }).catch(() => ({
-              supported: false,
-            }));
-            const sa = await TextToSpeech.isLanguageSupported({ lang: 'ar-SA' }).catch(() => ({
-              supported: false,
-            }));
-            targetLang = dz.supported ? 'ar-DZ' : sa.supported ? 'ar-SA' : 'ar';
-          }
-          await TextToSpeech.speak({
-            text: cleaned,
-            lang: targetLang,
-            rate,
-            pitch: 1.0,
-            volume: 1.0,
-            category: 'ambient',
-            queueStrategy: QueueStrategy.Flush,
-          });
-          onEnd?.();
-        } catch {
-          onError?.();
-        }
-      })();
-      return true;
-    }
-  } catch {
-    // Fall back to Web Speech API
-  }
-
-  try {
-    const utterance = new SpeechSynthesisUtterance(cleaned);
-    utterance.lang = lang === 'ar' ? 'ar-DZ' : langMap[lang];
-    utterance.rate = rate;
-
-    const voices = window.speechSynthesis.getVoices();
-    const prefix = lang === 'ar' ? 'ar' : lang === 'fr' ? 'fr' : 'en';
-    const matchedVoice = voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
-    if (matchedVoice) {
-      utterance.voice = matchedVoice;
-    }
-
-    utterance.onend = () => onEnd?.();
-    utterance.onerror = () => onError?.();
-
-    window.speechSynthesis.speak(utterance);
-    return true;
-  } catch {
-    onError?.();
+  if (!cleaned) {
+    onEnd?.();
     return false;
   }
+
+  void voiceService
+    .speak(cleaned, {
+      lang,
+      rate,
+      pitch: 1.0,
+      volume: 1.0,
+      cloudTtsEnabled: false,
+      maxWaitMs: 35000,
+    })
+    .then((ok) => {
+      if (ok) {
+        onEnd?.();
+      } else {
+        onError?.();
+      }
+    })
+    .catch(() => {
+      onError?.();
+    });
+
+  return true;
 }

@@ -2,11 +2,14 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type {
   AiProviderConfig,
+  AiResponderMode,
   AssistantPreferences,
   AssistantUsageToday,
   CurriculumLesson,
+  EducationLevel,
   FarahChatMessage,
   GameMissedItem,
+  LessonSourceType,
   LessonStatus,
   MemoryGameType,
   MistakeRecord,
@@ -16,6 +19,10 @@ import type {
   VoicePreferences,
 } from '../types/curriculum';
 import { calculateSM2 } from '../services/sm2';
+import {
+  getLessonSourcePreferenceKey,
+  saveAiGeneratedLessonToRepo,
+} from '../services/lessonRepository';
 
 export const DEFAULT_VOICE_PREFS: VoicePreferences = {
   enabled: true,
@@ -83,6 +90,8 @@ function createEmptyProgress(): StudentProgress {
     gameHighScores: {},
     gamesCompleted: 0,
     lessonCardProgress: {},
+    lessonQuizStats: {},
+    lessonGameStats: {},
   };
 }
 
@@ -106,6 +115,8 @@ interface AppStoreState {
   assistantPrefs: AssistantPreferences;
   assistantUsageToday: AssistantUsageToday;
   aiConfig: AiProviderConfig;
+  aiMode: AiResponderMode;
+  lessonSourceBySubject: Record<string, LessonSourceType>;
   farahChatsByKey: Record<string, FarahChatMessage[]>;
   pomodoroFocusRunning: boolean;
 
@@ -125,6 +136,15 @@ interface AppStoreState {
   updateVoicePrefs: (patch: Partial<VoicePreferences>) => void;
   updateAssistantPrefs: (patch: Partial<AssistantPreferences>) => void;
   updateAiConfig: (patch: Partial<AiProviderConfig>) => void;
+  setAiMode: (mode: AiResponderMode) => void;
+  toggleLocalAi: () => AiResponderMode;
+  getSubjectLessonSource: (level: EducationLevel, grade: number, subjectId: string) => LessonSourceType;
+  setSubjectLessonSource: (
+    level: EducationLevel,
+    grade: number,
+    subjectId: string,
+    source: LessonSourceType
+  ) => void;
   addAssistantUsageSeconds: (seconds: number) => void;
   appendFarahMessage: (chatKey: string, msg: FarahChatMessage) => void;
   updateFarahMessage: (chatKey: string, msgId: string, patch: Partial<FarahChatMessage>) => void;
@@ -136,12 +156,21 @@ interface AppStoreState {
   setLessonStatus: (lessonId: string, status: LessonStatus) => void;
   addXp: (amount: number, subjectId?: string, minutes?: number) => void;
   reviewFlashcard: (cardId: string, quality: 1 | 3 | 4 | 5) => void;
-  recordQuizAnswer: (subjectId: string, lessonId: string, question: QuizQuestion, isCorrect: boolean) => void;
+  recordQuizAnswer: (
+    subjectId: string,
+    lessonId: string,
+    question: QuizQuestion & { sourcePage?: string; cardHint?: number },
+    isCorrect: boolean
+  ) => void;
   clearMistake: (questionId: string) => void;
   completePomodoro: (subjectId?: string) => void;
   completeDailyChallenge: () => void;
   toggleDownloadLesson: (lessonId: string) => void;
-  saveAiGeneratedLesson: (lesson: CurriculumLesson) => void;
+  saveAiGeneratedLesson: (
+    lesson: CurriculumLesson,
+    ctx?: { level?: EducationLevel; grade?: number; subjectId?: string; subjectName?: string },
+    options?: { promoteToUpdated?: boolean }
+  ) => void;
   unlockBadge: (badgeId: string) => void;
   recordGameRound: (params: {
     gameType: MemoryGameType;
@@ -149,6 +178,7 @@ interface AppStoreState {
     xpEarned: number;
     accuracy: number;
     subjectId?: string;
+    lessonIds?: string[];
     missedItems: Array<Omit<GameMissedItem, 'wrongCount' | 'streakCorrect' | 'lastWrongAt' | 'nextReviewAt'>>;
     resolvedIds?: string[];
   }) => void;
@@ -191,6 +221,8 @@ export const useAppStore = create<AppStoreState>()(
       assistantPrefs: { ...DEFAULT_ASSISTANT_PREFS },
       assistantUsageToday: { date: new Date().toISOString().slice(0, 10), seconds: 0 },
       aiConfig: { ...DEFAULT_AI_CONFIG },
+      aiMode: 'auto',
+      lessonSourceBySubject: {},
       farahChatsByKey: {},
       pomodoroFocusRunning: false,
 
@@ -266,6 +298,27 @@ export const useAppStore = create<AppStoreState>()(
             ...patch,
           },
         })),
+      setAiMode: (aiMode) => set({ aiMode }),
+      toggleLocalAi: () => {
+        const current = get().aiMode ?? 'auto';
+        const next: AiResponderMode = current === 'online_only' ? 'auto' : 'online_only';
+        set({ aiMode: next });
+        return next;
+      },
+      getSubjectLessonSource: (level, grade, subjectId) => {
+        const key = getLessonSourcePreferenceKey(level, grade, subjectId);
+        const val = get().lessonSourceBySubject?.[key];
+        return val === 'book' || val === 'updated' || val === 'ai' ? val : 'book';
+      },
+      setSubjectLessonSource: (level, grade, subjectId, source) => {
+        const key = getLessonSourcePreferenceKey(level, grade, subjectId);
+        set((s) => ({
+          lessonSourceBySubject: {
+            ...(s.lessonSourceBySubject ?? {}),
+            [key]: source,
+          },
+        }));
+      },
       addAssistantUsageSeconds: (seconds) =>
         set((s) => {
           const today = new Date().toISOString().slice(0, 10);
@@ -393,6 +446,7 @@ export const useAppStore = create<AppStoreState>()(
         set((state) => {
           const cur = state.progressByProfile[pid] ?? createEmptyProgress();
           const nextMistakes = { ...cur.mistakes };
+          const now = Date.now();
           if (!isCorrect) {
             const existing = nextMistakes[question.id];
             const record: MistakeRecord = {
@@ -401,12 +455,29 @@ export const useAppStore = create<AppStoreState>()(
               questionId: question.id,
               question,
               wrongCount: (existing?.wrongCount ?? 0) + 1,
-              lastWrongAt: Date.now(),
+              lastWrongAt: now,
+              sourcePage: question.sourcePage ?? existing?.sourcePage,
+              cardHint: question.cardHint ?? existing?.cardHint,
             };
             nextMistakes[question.id] = record;
           } else {
             delete nextMistakes[question.id];
           }
+
+          const prevQuizStat = cur.lessonQuizStats?.[lessonId] ?? {
+            answered: 0,
+            correct: 0,
+            lastAnsweredAt: now,
+          };
+          const nextQuizStats = {
+            ...(cur.lessonQuizStats ?? {}),
+            [lessonId]: {
+              answered: prevQuizStat.answered + 1,
+              correct: prevQuizStat.correct + (isCorrect ? 1 : 0),
+              lastAnsweredAt: now,
+            },
+          };
+
           const streak = updateStreak(cur);
           const badges = new Set(cur.badges);
           if (cur.xp + 15 >= 150) badges.add('quiz_ace');
@@ -418,6 +489,7 @@ export const useAppStore = create<AppStoreState>()(
                 ...streak,
                 xp: cur.xp + (isCorrect ? 15 : 3),
                 mistakes: nextMistakes,
+                lessonQuizStats: nextQuizStats,
                 badges: Array.from(badges),
               },
             },
@@ -516,11 +588,24 @@ export const useAppStore = create<AppStoreState>()(
         });
       },
 
-      saveAiGeneratedLesson: (lesson) => {
+      saveAiGeneratedLesson: (lesson, ctx, options) => {
+        const activeProfile = get().profiles.find((p) => p.id === get().activeProfileId);
+        const saved = saveAiGeneratedLessonToRepo(
+          lesson,
+          {
+            level: ctx?.level ?? activeProfile?.level,
+            grade: ctx?.grade ?? activeProfile?.grade,
+            stream: activeProfile?.stream,
+            subjectId: ctx?.subjectId ?? lesson.subjectId,
+            subjectName: ctx?.subjectName,
+            term: lesson.term,
+          },
+          options
+        );
         set((state) => ({
           aiGeneratedLessons: {
             ...state.aiGeneratedLessons,
-            [lesson.id]: lesson,
+            [saved.id]: saved,
           },
         }));
       },
@@ -543,7 +628,7 @@ export const useAppStore = create<AppStoreState>()(
         });
       },
 
-      recordGameRound: ({ gameType, score, xpEarned, accuracy, subjectId, missedItems, resolvedIds = [] }) => {
+      recordGameRound: ({ gameType, score, xpEarned, accuracy, subjectId, lessonIds = [], missedItems, resolvedIds = [] }) => {
         const pid = get().activeProfileId;
         if (!pid) return;
         set((state) => {
@@ -598,6 +683,28 @@ export const useAppStore = create<AppStoreState>()(
             nextSubjectMinutes[subjectId] = (nextSubjectMinutes[subjectId] || 0) + 2;
           }
 
+          const involvedLessons = Array.from(
+            new Set([
+              ...lessonIds,
+              ...missedItems.map((m) => m.lessonId).filter(Boolean),
+            ])
+          );
+          const nextGameStats = { ...(cur.lessonGameStats ?? {}) };
+          for (const lid of involvedLessons) {
+            const prev = nextGameStats[lid] ?? {
+              rounds: 0,
+              totalAccuracy: 0,
+              bestScore: 0,
+              lastPlayedAt: now,
+            };
+            nextGameStats[lid] = {
+              rounds: prev.rounds + 1,
+              totalAccuracy: prev.totalAccuracy + accuracy,
+              bestScore: Math.max(prev.bestScore, score),
+              lastPlayedAt: now,
+            };
+          }
+
           return {
             progressByProfile: {
               ...state.progressByProfile,
@@ -611,6 +718,7 @@ export const useAppStore = create<AppStoreState>()(
                 gameMissedItems: nextMissed,
                 gameHighScores: nextHighScores,
                 gamesCompleted: nextGamesCompleted,
+                lessonGameStats: nextGameStats,
               },
             },
           };
@@ -717,6 +825,27 @@ export function useAssistantPrefs(): AssistantPreferences {
 export function useAiConfig(): AiProviderConfig {
   const cfg = useAppStore((s) => s.aiConfig);
   return { ...DEFAULT_AI_CONFIG, ...(cfg ?? {}) };
+}
+
+export function useAiMode(): AiResponderMode {
+  const mode = useAppStore((s) => s.aiMode);
+  return mode === 'online_only' || mode === 'local_only' || mode === 'auto' ? mode : 'auto';
+}
+
+export function useSubjectLessonSource(
+  level: EducationLevel,
+  grade: number,
+  subjectId: string
+): [LessonSourceType, (source: LessonSourceType) => void] {
+  const key = getLessonSourcePreferenceKey(level, grade, subjectId);
+  const stored = useAppStore((s) => s.lessonSourceBySubject?.[key]);
+  const setSubjectLessonSource = useAppStore((s) => s.setSubjectLessonSource);
+  const current: LessonSourceType =
+    stored === 'book' || stored === 'updated' || stored === 'ai' ? stored : 'book';
+  return [
+    current,
+    (nextSource: LessonSourceType) => setSubjectLessonSource(level, grade, subjectId, nextSource),
+  ];
 }
 
 export function useActiveProfile(): StudentProfile | null {

@@ -5,6 +5,7 @@ import type {
   CurriculumSubject,
   EducationLevel,
   HighSchoolStream,
+  LessonGameData,
   MistakeAnalysisResult,
   MistakeRecord,
   OralEvaluationResult,
@@ -23,6 +24,7 @@ import {
   streamByokChat,
   testByokConnection,
 } from './aiByokClient';
+import { normalizeLessonToUnified } from './lessonRepository';
 
 export { AiProviderError, fetchAvailableModels, type ConnectionTestResult };
 
@@ -46,7 +48,7 @@ export interface OralQuestionResult {
 
 export type FarahStreamTask = 'chat' | 'simplify' | 'artifacts' | 'rapid_review';
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const API_BASE_URL = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 const DEVICE_ID_STORAGE_KEY = 'farah-anon-device-id';
 
 /**
@@ -750,15 +752,272 @@ export async function evaluateFeynmanExplanation(params: {
   });
 }
 
+export interface LessonValidationResult {
+  valid: boolean;
+  issues: string[];
+}
+
+export function validateUnifiedLessonPayload(raw: unknown): LessonValidationResult {
+  const issues: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { valid: false, issues: ['المخرجات ليست كائن JSON صالحاً'] };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const summary = Array.isArray(obj.summary)
+    ? obj.summary.filter((s) => typeof s === 'string' && s.trim().length > 2)
+    : [];
+  if (summary.length < 2) {
+    issues.push('يجب أن يحتوي الملخص (summary) على نقطتين واضحتين على الأقل.');
+  }
+
+  const expl = obj.explanation as Record<string, unknown> | undefined;
+  const introOk = Boolean(expl && typeof expl.intro === 'string' && expl.intro.trim().length > 8);
+  const sections = Array.isArray(expl?.sections)
+    ? (expl.sections as Array<Record<string, unknown>>).filter(
+        (s) =>
+          s &&
+          typeof s.heading === 'string' &&
+          s.heading.trim().length > 1 &&
+          typeof s.body === 'string' &&
+          s.body.trim().length > 10
+      )
+    : [];
+  if (!introOk && sections.length === 0) {
+    issues.push('يجب أن يتضمن الشرح مقدمة (intro) وقسماً واحداً على الأقل (sections).');
+  } else if (sections.length === 0) {
+    issues.push('يجب أن يتضمن الشرح قسماً واحداً على الأقل يحتوي على heading و body.');
+  }
+
+  const flashcards = Array.isArray(obj.flashcards)
+    ? (obj.flashcards as Array<Record<string, unknown>>).filter(
+        (f) =>
+          f &&
+          typeof f.front === 'string' &&
+          f.front.trim().length > 1 &&
+          typeof f.back === 'string' &&
+          f.back.trim().length > 1
+      )
+    : [];
+  if (flashcards.length < 4) {
+    issues.push('يجب توليد 4 بطاقات مراجعة (flashcards) صالحة على الأقل (ويُفضّل 10).');
+  }
+
+  const quiz = Array.isArray(obj.quiz)
+    ? (obj.quiz as Array<Record<string, unknown>>).filter(
+        (q) =>
+          q &&
+          typeof q.question === 'string' &&
+          q.question.trim().length > 3 &&
+          typeof q.correctAnswer === 'string' &&
+          q.correctAnswer.trim().length > 0
+      )
+    : [];
+  if (quiz.length < 4) {
+    issues.push('يجب توليد 4 أسئلة اختبار (quiz) صالحة على الأقل (ويُفضّل 10).');
+  }
+
+  return {
+    valid: issues.length === 0,
+    issues,
+  };
+}
+
+export function normalizeGeneratedLessonResponse(
+  raw: Record<string, unknown>,
+  params: {
+    level: EducationLevel;
+    grade: number;
+    stream?: HighSchoolStream;
+    subjectId?: string;
+    subjectName: string;
+    term: TermNumber;
+    lessonId: string;
+    lessonTitle: string;
+  }
+): CurriculumLesson {
+  const cleanStr = (v: unknown, fallback = ''): string =>
+    typeof v === 'string' ? v.trim() : fallback;
+
+  const rawSummary = Array.isArray(raw.summary)
+    ? raw.summary.map((s) => cleanStr(s)).filter(Boolean)
+    : [];
+  const rawObjectives = Array.isArray(raw.objectives)
+    ? raw.objectives.map((s) => cleanStr(s)).filter(Boolean)
+    : [];
+
+  const explObj = (raw.explanation as Record<string, unknown>) || {};
+  const rawSections = Array.isArray(explObj.sections)
+    ? (explObj.sections as Array<Record<string, unknown>>)
+        .map((s) => ({
+          heading: cleanStr(s?.heading, 'محور الدرس'),
+          body: cleanStr(s?.body),
+          algerianExample: cleanStr(s?.algerianExample, 'مثال من الواقع الدراسي الجزائري.'),
+        }))
+        .filter((s) => s.body.length > 0)
+    : [];
+
+  const rawKeyTerms = Array.isArray(raw.keyTerms)
+    ? (raw.keyTerms as Array<Record<string, unknown>>)
+        .map((k) => ({
+          term: cleanStr(k?.term),
+          definition: cleanStr(k?.definition),
+          category: (['person', 'concept', 'date', 'place'].includes(cleanStr(k?.category))
+            ? cleanStr(k?.category)
+            : 'concept') as 'person' | 'concept' | 'date' | 'place',
+        }))
+        .filter((k) => k.term && k.definition)
+    : [];
+
+  const rawTimeline = Array.isArray(raw.timeline)
+    ? (raw.timeline as Array<Record<string, unknown>>)
+        .map((t) => ({
+          date: cleanStr(t?.date),
+          event: cleanStr(t?.event),
+          significance: cleanStr(t?.significance),
+        }))
+        .filter((t) => t.date && t.event)
+    : [];
+
+  const rawFlashcards = Array.isArray(raw.flashcards)
+    ? (raw.flashcards as Array<Record<string, unknown>>)
+        .map((f, idx) => ({
+          id: cleanStr(f?.id) || `${params.lessonId}_fc_${idx + 1}`,
+          front: cleanStr(f?.front),
+          back: cleanStr(f?.back),
+          hint: cleanStr(f?.hint) || undefined,
+        }))
+        .filter((f) => f.front && f.back)
+        .slice(0, 12)
+    : [];
+
+  const rawQuiz = Array.isArray(raw.quiz)
+    ? (raw.quiz as Array<Record<string, unknown>>)
+        .map((q, idx) => {
+          const qTypeRaw = cleanStr(q?.type, 'mcq');
+          const qType = (
+            ['mcq', 'tf', 'fill', 'order', 'match'].includes(qTypeRaw) ? qTypeRaw : 'mcq'
+          ) as 'mcq' | 'tf' | 'fill' | 'order' | 'match';
+          const correctAnswer = cleanStr(q?.correctAnswer);
+          let options = Array.isArray(q?.options)
+            ? q.options.map((o) => cleanStr(o)).filter(Boolean)
+            : undefined;
+          if (qType === 'tf') {
+            options = ['صحيح', 'خطأ'];
+          } else if (qType === 'mcq' && options && options.length > 0 && !options.includes(correctAnswer)) {
+            options = [correctAnswer, ...options.slice(0, 3)];
+          }
+          return {
+            id: cleanStr(q?.id) || `${params.lessonId}_q_${idx + 1}`,
+            type: qType,
+            question: cleanStr(q?.question),
+            options,
+            correctAnswer,
+            explanation: cleanStr(q?.explanation, 'راجع خلاصة الدرس للتحقق من الفكرة.'),
+          };
+        })
+        .filter((q) => q.question && q.correctAnswer)
+        .slice(0, 12)
+    : [];
+
+  const rawMnemonics = Array.isArray(raw.mnemonics)
+    ? (raw.mnemonics as Array<Record<string, unknown>>)
+        .map((m) => ({
+          type: (['acronym', 'rhyme', 'story', 'visual_anchor'].includes(cleanStr(m?.type))
+            ? cleanStr(m?.type)
+            : 'acronym') as 'acronym' | 'rhyme' | 'story' | 'visual_anchor',
+          title: cleanStr(m?.title, 'حيلة للحفظ'),
+          content: cleanStr(m?.content),
+          tip: cleanStr(m?.tip) || undefined,
+        }))
+        .filter((m) => m.content)
+    : [];
+
+  const rawMistakes = Array.isArray(raw.commonMistakes)
+    ? raw.commonMistakes.map((m) => cleanStr(m)).filter(Boolean)
+    : [];
+
+  const rawExercises = Array.isArray(raw.exercises)
+    ? (raw.exercises as Array<Record<string, unknown>>)
+        .map((e, idx) => ({
+          id: cleanStr(e?.id) || `${params.lessonId}_ex_${idx + 1}`,
+          difficulty: (cleanStr(e?.difficulty) === 'easy'
+            ? 'easy'
+            : cleanStr(e?.difficulty) === 'hard' || cleanStr(e?.difficulty) === 'exam'
+              ? 'hard'
+              : 'medium') as 'easy' | 'medium' | 'hard',
+          examStyle: cleanStr(e?.examStyle) || undefined,
+          statement: cleanStr(e?.statement),
+          steps: Array.isArray(e?.steps) ? e.steps.map((s) => cleanStr(s)).filter(Boolean) : [],
+          finalAnswer: cleanStr(e?.finalAnswer),
+        }))
+        .filter((e) => e.statement && e.finalAnswer)
+    : [];
+
+  const mindMapObj = raw.mindMap as CurriculumLesson['mindMap'] | undefined;
+  const gameDataRaw = raw.gameData as LessonGameData | undefined;
+
+  const baseLesson: CurriculumLesson = {
+    id: params.lessonId,
+    title: params.lessonTitle,
+    term: params.term,
+    estimatedMinutes: Math.max(5, Math.min(60, Number(raw.estimatedMinutes || 15))),
+    objectives: rawObjectives.length > 0 ? rawObjectives : [`فهم أساسيات ${params.lessonTitle}`],
+    summary: rawSummary.length > 0 ? rawSummary : [params.lessonTitle],
+    explanation: {
+      intro: cleanStr(explObj.intro, `مقدمة شاملة لدرس ${params.lessonTitle}`),
+      sections: rawSections,
+    },
+    timeline: rawTimeline,
+    keyTerms: rawKeyTerms,
+    mindMap:
+      mindMapObj && Array.isArray(mindMapObj.children)
+        ? mindMapObj
+        : { id: 'root', label: params.lessonTitle, children: [] },
+    flashcards: rawFlashcards,
+    mnemonics: rawMnemonics,
+    quiz: rawQuiz,
+    exercises: rawExercises,
+    commonMistakes: rawMistakes,
+    visualNotes: Array.isArray(raw.visualNotes) ? (raw.visualNotes as CurriculumLesson['visualNotes']) : [],
+    gameData: gameDataRaw,
+    isAiGenerated: true,
+    hasFullContent: true,
+    source: 'ai',
+    approved: false,
+    needsReview: true,
+  };
+
+  return normalizeLessonToUnified(
+    baseLesson,
+    {
+      level: params.level,
+      grade: params.grade,
+      stream: params.stream,
+      subjectId: params.subjectId,
+      subjectName: params.subjectName,
+      term: params.term,
+    },
+    'ai'
+  );
+}
+
+const UNIFIED_LESSON_SCHEMA_HINT =
+  '{"estimatedMinutes":15,"objectives":["string"],"summary":["string (4-6 clear points)"],"explanation":{"intro":"string","sections":[{"heading":"string","body":"string","algerianExample":"string"}]},"keyTerms":[{"term":"string","definition":"string","category":"concept|person|date|place"}],"timeline":[{"date":"string","event":"string","significance":"string"}],"mindMap":{"id":"root","label":"string","children":[{"id":"b1","label":"string","subItems":["string"]}]},"flashcards":[{"id":"f1","front":"string","back":"string","hint":"string"}],"mnemonics":[{"type":"acronym","title":"string","content":"string","tip":"string"}],"commonMistakes":["string"],"quiz":[{"id":"q1","type":"mcq|tf|fill","question":"string","options":["a","b","c","d"],"correctAnswer":"a","explanation":"string"}],"exercises":[{"id":"e1","difficulty":"easy","statement":"string","steps":["string"],"finalAnswer":"string"}],"gameData":{"matchingPairs":[{"left":"string","right":"string","label":"string"}],"fillSentences":[{"sentence":"string ___ string","answer":"string","explanation":"string"}],"tfStatements":[{"statement":"string","isTrue":true,"explanation":"string"}]}}';
+
 export async function generateAiLesson(params: {
   level: EducationLevel;
   grade: number;
   stream?: HighSchoolStream;
+  subjectId?: string;
   subjectName: string;
   term: TermNumber;
   lessonId: string;
   lessonTitle: string;
   language: 'ar' | 'fr' | 'en';
+  textbookText?: string;
+  textbookImageBase64?: string;
+  textbookImageMimeType?: string;
 }): Promise<CurriculumLesson> {
   ensureOnline();
   const byok = await getOptionalByokCreds();
@@ -777,50 +1036,67 @@ export async function generateAiLesson(params: {
       pedagogy,
       langInstruction,
       `أنشئ وحدة مراجعة متكاملة للدرس "${params.lessonTitle}" في مادة ${params.subjectName} (الفصل ${params.term}${params.stream ? ` - شعبة ${params.stream}` : ''}).`,
+      'المطلوب بدقة: ملخص من 4 إلى 6 نقاط، شرح منظم مع أمثلة جزائرية، مصطلحات keyTerms، تواريخ timeline إن وجدت، 10 بطاقات مراجعة flashcards، 10 أسئلة اختبار متنوعة quiz (اختيار من متعدد mcq، صح/خطأ tf، أكمل الفراغ fill)، حيل حفظ mnemonics، أخطاء شائعة commonMistakes، خريطة ذهنية mindMap، وبيانات ألعاب gameData.',
+      params.textbookText?.trim()
+        ? 'اعتمد أساساً على نص الكتاب المدرسي المرفق ولا تختلق معلومات تتناقض معه.'
+        : 'التزم بالمنهاج الجزائري الرسمي ولا تختلق حقائق غير مؤكدة.',
       'استعمل LaTeX محصوراً بين $...$ للرموز الرياضية والكيميائية عند اللزوم.',
     ].join('\n');
 
-    const raw = await callByokJson<Partial<CurriculumLesson>>(byok, {
+    const promptParts = [
+      `ولّد محتوى المراجعة الكامل للدرس: "${params.lessonTitle}"`,
+      params.textbookText?.trim()
+        ? `نص مرجعي من الكتاب المدرسي:\n${params.textbookText.trim().slice(0, 8000)}`
+        : '',
+      params.textbookImageBase64
+        ? 'تم إرفاق صورة صفحة من الكتاب المدرسي؛ استخرج منها الأفكار والمفاهيم الأساسية لبناء الدرس.'
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    let raw = await callByokJson<Record<string, unknown>>(byok, {
       systemInstruction,
-      userPrompt: `ولّد محتوى المراجعة الكامل للدرس: "${params.lessonTitle}"`,
-      jsonSchemaHint:
-        '{"estimatedMinutes":15,"objectives":["string"],"summary":["string"],"explanation":{"intro":"string","sections":[{"heading":"string","body":"string","algerianExample":"string"}]},"mindMap":{"id":"root","label":"string","children":[{"id":"b1","label":"string","subItems":["string"]}]},"flashcards":[{"id":"f1","front":"string","back":"string","hint":"string"}],"mnemonics":[{"type":"acronym","title":"string","content":"string","tip":"string"}],"quiz":[{"id":"q1","type":"mcq","question":"string","options":["a","b","c","d"],"correctAnswer":"a","explanation":"string"}],"exercises":[{"id":"e1","difficulty":"easy","statement":"string","steps":["string"],"finalAnswer":"string"}]}',
+      userPrompt: promptParts,
+      jsonSchemaHint: UNIFIED_LESSON_SCHEMA_HINT,
+      imageBase64: params.textbookImageBase64,
+      imageMimeType: params.textbookImageMimeType,
     });
 
-    return {
-      id: params.lessonId,
-      title: params.lessonTitle,
-      term: params.term,
-      estimatedMinutes: Number(raw.estimatedMinutes || 15),
-      objectives: Array.isArray(raw.objectives) ? raw.objectives : [`فهم أساسيات ${params.lessonTitle}`],
-      summary: Array.isArray(raw.summary) ? raw.summary : [params.lessonTitle],
-      explanation: {
-        intro: raw.explanation?.intro || `مقدمة لدرس ${params.lessonTitle}`,
-        sections: Array.isArray(raw.explanation?.sections) ? raw.explanation.sections : [],
-      },
-      mindMap: raw.mindMap?.children
-        ? raw.mindMap
-        : { id: 'root', label: params.lessonTitle, children: [] },
-      flashcards: Array.isArray(raw.flashcards) ? raw.flashcards : [],
-      mnemonics: Array.isArray(raw.mnemonics) ? raw.mnemonics : [],
-      quiz: Array.isArray(raw.quiz) ? raw.quiz : [],
-      exercises: Array.isArray(raw.exercises) ? raw.exercises : [],
-      visualNotes: Array.isArray(raw.visualNotes) ? raw.visualNotes : undefined,
-      isAiGenerated: true,
-      hasFullContent: true,
-    };
+    let check = validateUnifiedLessonPayload(raw);
+    if (!check.valid) {
+      // Single automatic JSON repair pass
+      raw = await callByokJson<Record<string, unknown>>(byok, {
+        systemInstruction:
+          'أنت مصلح بيانات JSON تعليمية. أصلح الكائن التالي وأكمل الحقول الناقصة ليكون درساً متكاملاً وصالحاً للمنهاج الجزائري.',
+        userPrompt: `المشاكل المكتشفة:\n- ${check.issues.join('\n- ')}\n\nعنوان الدرس: ${params.lessonTitle}\nالكائن الجزئي:\n${JSON.stringify(raw).slice(0, 7500)}`,
+        jsonSchemaHint: UNIFIED_LESSON_SCHEMA_HINT,
+      });
+      check = validateUnifiedLessonPayload(raw);
+    }
+
+    if (!check.valid) {
+      throw new Error(`تعذر إكمال بنية الدرس المولّد: ${check.issues[0]}`);
+    }
+
+    return normalizeGeneratedLessonResponse(raw, params);
   }
 
-  const data = await postJson<{ lesson: Omit<CurriculumLesson, 'id' | 'title' | 'term'> }>(
+  const data = await postJson<{ lesson: Record<string, unknown> }>(
     '/api/ai/generate-lesson',
-    params
+    {
+      level: params.level,
+      grade: params.grade,
+      stream: params.stream,
+      subjectId: params.subjectId,
+      subjectName: params.subjectName,
+      term: params.term,
+      lessonTitle: params.lessonTitle,
+      language: params.language,
+      textbookText: params.textbookText?.slice(0, 9000),
+      textbookImageBase64: params.textbookImageBase64,
+      textbookImageMimeType: params.textbookImageMimeType,
+    }
   );
-  return {
-    ...data.lesson,
-    id: params.lessonId,
-    title: params.lessonTitle,
-    term: params.term,
-    isAiGenerated: true,
-    hasFullContent: true,
-  };
+  return normalizeGeneratedLessonResponse(data.lesson ?? {}, params);
 }

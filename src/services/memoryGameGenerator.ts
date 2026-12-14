@@ -1,20 +1,33 @@
 import type {
   CurriculumLesson,
   CurriculumSubject,
+  EducationLevel,
   GameDifficulty,
+  HighSchoolStream,
+  LessonSourceType,
   MapExerciseData,
   MemoryGameType,
+  StudentProgress,
   TermNumber,
 } from '../types/curriculum';
 import { resolveLessonWithCache } from '../data/curriculumCatalog';
+import {
+  getEnrichedSubjectsForStudent,
+  hasMeaningfulContent,
+  resolveLessonBySource,
+} from './lessonRepository';
+import { prioritizeMissedItems } from './questionGenerator';
 
-export type HgcSubjectCategory = 'all' | 'history' | 'geography' | 'civic';
+export type HgcSubjectCategory = 'all' | 'history' | 'geography' | 'civic' | 'other';
 
 export interface LessonEntryWithContext {
   subject: CurriculumSubject;
   category: Exclude<HgcSubjectCategory, 'all'>;
   lesson: CurriculumLesson;
   term: TermNumber;
+  requestedSource?: LessonSourceType;
+  actualSource?: LessonSourceType;
+  isFallback?: boolean;
 }
 
 export interface TimelineOrderCard {
@@ -126,39 +139,74 @@ export function classifyHgcSubject(subject: CurriculumSubject): Exclude<HgcSubje
 export function collectHgcLessons(params: {
   subjects: CurriculumSubject[];
   aiCache?: Record<string, CurriculumLesson>;
+  preferredSource?: LessonSourceType;
+  level?: EducationLevel;
+  grade?: number;
+  stream?: HighSchoolStream;
   category?: HgcSubjectCategory;
   term?: TermNumber | 'all';
   lessonId?: string | 'all';
+  includeAllSubjects?: boolean;
 }): LessonEntryWithContext[] {
-  const { subjects, aiCache = {}, category = 'all', term = 'all', lessonId = 'all' } = params;
-  const entries: LessonEntryWithContext[] = [];
+  const {
+    subjects,
+    aiCache = {},
+    preferredSource = 'book',
+    level,
+    grade,
+    stream,
+    category = 'all',
+    term = 'all',
+    lessonId = 'all',
+    includeAllSubjects = false,
+  } = params;
 
-  for (const subject of subjects) {
-    const subjCat = classifyHgcSubject(subject);
-    if (!subjCat) continue;
+  const workingSubjects =
+    level && grade
+      ? getEnrichedSubjectsForStudent(subjects, level, grade, stream)
+      : subjects;
+
+  const entries: LessonEntryWithContext[] = [];
+  const seenIds = new Set<string>();
+
+  for (const subject of workingSubjects) {
+    const hgcCat = classifyHgcSubject(subject);
+    if (!hgcCat && !includeAllSubjects) continue;
+    const subjCat: Exclude<HgcSubjectCategory, 'all'> = hgcCat ?? 'other';
     if (category !== 'all' && subjCat !== category) continue;
 
     ([1, 2, 3] as TermNumber[]).forEach((t) => {
       if (term !== 'all' && t !== term) return;
       for (const rawLesson of subject.lessonsByTerm?.[t] ?? []) {
-        if (!rawLesson) continue;
-        const lesson = resolveLessonWithCache(rawLesson, aiCache);
-        if (!lesson) continue;
-        if (lessonId !== 'all' && lesson.id !== lessonId) continue;
-        // Skip empty placeholder lessons with zero study records
-        const hasRecords =
-          (Array.isArray(lesson.timeline) && lesson.timeline.length > 0) ||
-          (Array.isArray(lesson.keyTerms) && lesson.keyTerms.length > 0) ||
-          (Array.isArray(lesson.flashcards) && lesson.flashcards.length > 0) ||
-          (Array.isArray(lesson.quiz) && lesson.quiz.length > 0) ||
-          Boolean(Array.isArray(lesson.mapExercise?.regions) && lesson.mapExercise.regions.length > 0);
-        if (!hasRecords) continue;
+        if (!rawLesson || seenIds.has(rawLesson.id)) continue;
+        if (lessonId !== 'all' && rawLesson.id !== lessonId) continue;
 
+        const resolved = resolveLessonBySource({
+          lessonId: rawLesson.id,
+          baseLesson: resolveLessonWithCache(rawLesson, aiCache),
+          preferredSource,
+          ctx: {
+            level: level ?? subject.levels[0],
+            grade: grade ?? subject.grades?.[0] ?? 1,
+            stream,
+            subjectId: subject.id,
+            subjectName: subject.name,
+            term: t,
+          },
+        });
+        const lesson = resolved?.lesson ?? resolveLessonWithCache(rawLesson, aiCache);
+        if (!lesson) continue;
+        if (!hasMeaningfulContent(lesson)) continue;
+
+        seenIds.add(lesson.id);
         entries.push({
           subject,
           category: subjCat,
           lesson,
           term: t,
+          requestedSource: preferredSource,
+          actualSource: resolved?.actualSource ?? lesson.source ?? 'book',
+          isFallback: resolved?.isFallback ?? false,
         });
       }
     });
@@ -387,7 +435,8 @@ export function generateTimelineOrderRound(
 export function generateWhoAmIQuestions(
   entries: LessonEntryWithContext[],
   allPoolEntries: LessonEntryWithContext[],
-  difficulty: GameDifficulty
+  difficulty: GameDifficulty,
+  progress?: StudentProgress
 ): WhoAmIQuestion[] {
   const questionCount = difficulty === 'easy' ? 5 : difficulty === 'medium' ? 6 : 8;
   const optionCount = difficulty === 'easy' ? 4 : difficulty === 'medium' ? 5 : 6;
@@ -485,7 +534,8 @@ export function generateWhoAmIQuestions(
     });
   }
 
-  const chosen = shuffleArray(candidates).slice(0, questionCount);
+  const prioritized = prioritizeMissedItems(shuffleArray(candidates), progress);
+  const chosen = prioritized.slice(0, questionCount);
   const questions: WhoAmIQuestion[] = [];
 
   for (const item of chosen) {
@@ -549,7 +599,8 @@ export function generateMapChallengeRounds(
 // ============================================================
 export function generateMemoryMatchDeck(
   entries: LessonEntryWithContext[],
-  difficulty: GameDifficulty
+  difficulty: GameDifficulty,
+  progress?: StudentProgress
 ): MemoryMatchPair[] {
   const targetPairs = difficulty === 'easy' ? 4 : difficulty === 'medium' ? 6 : 8;
   const candidates: MemoryMatchPair[] = [];
@@ -635,9 +686,26 @@ export function generateMemoryMatchDeck(
         });
       }
     });
+    // 5) Unified gameData.matchingPairs (from AI / updated imports)
+    (e.lesson.gameData?.matchingPairs || []).forEach((mp, idx) => {
+      pushUnique({
+        id: `${e.lesson.id}_mm_gd_${idx}`,
+        leftText: mp.left,
+        rightText: mp.right,
+        pairTypeLabel: mp.label || 'مطابقة',
+        lessonId: e.lesson.id,
+        lessonTitle: e.lesson.title,
+        subjectId: e.subject.id,
+        subjectName: e.subject.name,
+        sourcePage: e.lesson.sourcePage,
+      });
+    });
   }
 
-  return shuffleArray(candidates).slice(0, Math.min(targetPairs, candidates.length));
+  return prioritizeMissedItems(shuffleArray(candidates), progress).slice(
+    0,
+    Math.min(targetPairs, candidates.length)
+  );
 }
 
 // ============================================================
@@ -646,7 +714,8 @@ export function generateMemoryMatchDeck(
 export function generateFillBlankQuestions(
   entries: LessonEntryWithContext[],
   allPoolEntries: LessonEntryWithContext[],
-  difficulty: GameDifficulty
+  difficulty: GameDifficulty,
+  progress?: StudentProgress
 ): FillBlankQuestion[] {
   const questionCount = difficulty === 'easy' ? 5 : difficulty === 'medium' ? 7 : 9;
   const bankSize = difficulty === 'easy' ? 4 : difficulty === 'medium' ? 5 : 6;
@@ -774,9 +843,34 @@ export function generateFillBlankQuestions(
         sourcePage: e.lesson.sourcePage,
       });
     });
+
+    // D. Unified gameData.fillSentences
+    (e.lesson.gameData?.fillSentences || []).forEach((fs, idx) => {
+      const answer = fs.answer.trim();
+      if (!answer || answer.length > 48 || seenSentences.has(fs.sentence)) return;
+      seenSentences.add(fs.sentence);
+      const distractors = shuffleArray(
+        (termBankByCat[e.category] || []).concat(termBankByCat.all)
+      )
+        .filter((w) => w !== answer)
+        .slice(0, bankSize - 1);
+      if (distractors.length < 2) return;
+      questions.push({
+        id: `${e.lesson.id}_fill_gd_${idx}`,
+        sentence: fs.sentence,
+        correctAnswer: answer,
+        wordBank: shuffleArray([answer, ...distractors]),
+        explanation: fs.explanation || `${answer}`,
+        lessonId: e.lesson.id,
+        lessonTitle: e.lesson.title,
+        subjectId: e.subject.id,
+        subjectName: e.subject.name,
+        sourcePage: e.lesson.sourcePage,
+      });
+    });
   }
 
-  return shuffleArray(questions).slice(0, questionCount);
+  return prioritizeMissedItems(shuffleArray(questions), progress).slice(0, questionCount);
 }
 
 // ============================================================
@@ -785,7 +879,8 @@ export function generateFillBlankQuestions(
 export function generateSpeedTfQuestions(
   entries: LessonEntryWithContext[],
   allPoolEntries: LessonEntryWithContext[],
-  difficulty: GameDifficulty
+  difficulty: GameDifficulty,
+  progress?: StudentProgress
 ): SpeedTfQuestion[] {
   const questionCount = difficulty === 'easy' ? 8 : difficulty === 'medium' ? 12 : 15;
   const questions: SpeedTfQuestion[] = [];
@@ -893,9 +988,39 @@ export function generateSpeedTfQuestions(
         }
       }
     });
+
+    // 4) Unified gameData.tfStatements + commonMistakes
+    (e.lesson.gameData?.tfStatements || []).forEach((tf, idx) => {
+      pushUnique({
+        id: `${e.lesson.id}_tf_gd_${idx}`,
+        statement: tf.statement,
+        isTrue: tf.isTrue,
+        explanation: tf.explanation || tf.statement,
+        lessonId: e.lesson.id,
+        lessonTitle: e.lesson.title,
+        subjectId: e.subject.id,
+        subjectName: e.subject.name,
+        sourcePage: e.lesson.sourcePage,
+      });
+    });
+
+    (e.lesson.commonMistakes || []).forEach((cm, idx) => {
+      if (cm.length > 130) return;
+      pushUnique({
+        id: `${e.lesson.id}_tf_cm_${idx}`,
+        statement: `ملاحظة درسية: من الأخطاء الشائعة التي يجب تجنبها «${cm}».`,
+        isTrue: true,
+        explanation: `صحيح: احذر من هذا الخطأ الشائع (${cm}).`,
+        lessonId: e.lesson.id,
+        lessonTitle: e.lesson.title,
+        subjectId: e.subject.id,
+        subjectName: e.subject.name,
+        sourcePage: e.lesson.sourcePage,
+      });
+    });
   }
 
-  return shuffleArray(questions).slice(0, questionCount);
+  return prioritizeMissedItems(shuffleArray(questions), progress).slice(0, questionCount);
 }
 
 export const MEMORY_GAME_META: Record<

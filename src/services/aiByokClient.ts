@@ -1026,14 +1026,29 @@ export async function callByokJson<T>(
     systemInstruction: string;
     userPrompt: string;
     jsonSchemaHint: string;
+    imageBase64?: string;
+    imageMimeType?: string;
   },
   signal?: AbortSignal
 ): Promise<T> {
   const fullSystem = `${params.systemInstruction}\n\nأعد النتيجة بصيغة JSON صالحة فقط دون أي نص إضافي قبل أو بعد الكائن.\nالمخطط المطلوب:\n${params.jsonSchemaHint}`;
+  const cleanImageB64 = params.imageBase64?.trim();
+  const safeImageMime = params.imageMimeType?.trim() || 'image/jpeg';
 
   const { result } = await runWithModelFallback(creds, async (activeCreds) => {
     if (activeCreds.provider === 'google_gemini') {
       const url = `${activeCreds.baseUrl}/models/${encodeURIComponent(activeCreds.model)}:generateContent`;
+      const parts: Array<Record<string, unknown>> = [];
+      if (cleanImageB64) {
+        parts.push({
+          inlineData: {
+            mimeType: safeImageMime,
+            data: cleanImageB64,
+          },
+        });
+      }
+      parts.push({ text: params.userPrompt });
+
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -1042,7 +1057,7 @@ export async function callByokJson<T>(
         },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: fullSystem }] },
-          contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
+          contents: [{ role: 'user', parts }],
           generationConfig: { responseMimeType: 'application/json' },
         }),
         signal,
@@ -1066,6 +1081,16 @@ export async function callByokJson<T>(
     }
 
     const url = `${activeCreds.baseUrl}/chat/completions`;
+    const userContent = cleanImageB64
+      ? [
+          { type: 'text', text: params.userPrompt },
+          {
+            type: 'image_url',
+            image_url: { url: `data:${safeImageMime};base64,${cleanImageB64}` },
+          },
+        ]
+      : params.userPrompt;
+
     const sendOpenAiJson = async (useResponseFormat: boolean) =>
       fetch(url, {
         method: 'POST',
@@ -1075,7 +1100,7 @@ export async function callByokJson<T>(
           ...(useResponseFormat ? { response_format: { type: 'json_object' } } : {}),
           messages: [
             { role: 'system', content: fullSystem },
-            { role: 'user', content: params.userPrompt },
+            { role: 'user', content: userContent },
           ],
         }),
         signal,

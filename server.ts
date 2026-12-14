@@ -418,7 +418,7 @@ async function startServer() {
     }
   });
 
-  // 4. Generate Full Lesson Content on demand when a lesson isn't pre-authored yet
+  // 4. Generate Full Unified Lesson Content on demand (supports optional textbook text & image)
   app.post('/api/ai/generate-lesson', async (req, res) => {
     const ai = getAiClient();
     if (!ai) {
@@ -428,7 +428,18 @@ async function startServer() {
       return;
     }
 
-    const { level, grade, stream, subjectName, term, lessonTitle, language } = req.body as {
+    const {
+      level,
+      grade,
+      stream,
+      subjectName,
+      term,
+      lessonTitle,
+      language,
+      textbookText,
+      textbookImageBase64,
+      textbookImageMimeType,
+    } = req.body as {
       level?: string;
       grade?: number;
       stream?: string;
@@ -436,6 +447,9 @@ async function startServer() {
       term?: number;
       lessonTitle?: string;
       language?: 'ar' | 'fr' | 'en';
+      textbookText?: string;
+      textbookImageBase64?: string;
+      textbookImageMimeType?: string;
     };
 
     if (!subjectName || !lessonTitle) {
@@ -456,157 +470,256 @@ async function startServer() {
       pedagogy,
       langInstruction,
       `أنشئ وحدة مراجعة متكاملة للدرس "${lessonTitle}" في مادة ${subjectName} (الفصل ${term || 1}${stream ? ` - شعبة ${stream}` : ''}).`,
+      'المطلوب بدقة: ملخص من 4 إلى 6 نقاط، شرح منظم مع أمثلة جزائرية، مصطلحات keyTerms، تواريخ timeline إن وجدت، 10 بطاقات مراجعة flashcards، 10 أسئلة اختبار متنوعة quiz (mcq/tf/fill)، حيل حفظ mnemonics، أخطاء شائعة commonMistakes، خريطة ذهنية mindMap، وبيانات ألعاب gameData.',
       'استعمل LaTeX محصوراً بين $...$ للرموز الرياضية والكيميائية عند اللزوم.',
-      'التزم بدقة بالمحتوى المدرسي الرسمي ولا تختلق حقائق غير مؤكدة.',
+      textbookText?.trim()
+        ? 'اعتمد أساساً على نص الكتاب المدرسي المرفق ولا تختلق حقائق تتناقض معه.'
+        : 'التزم بدقة بالمحتوى المدرسي الرسمي ولا تختلق حقائق غير مؤكدة.',
     ].join('\n');
 
-    try {
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: `ولّد محتوى المراجعة الكامل للدرس: "${lessonTitle}"`,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              estimatedMinutes: { type: Type.INTEGER },
-              objectives: { type: Type.ARRAY, items: { type: Type.STRING } },
-              summary: { type: Type.ARRAY, items: { type: Type.STRING } },
-              explanation: {
+    const promptText = [
+      `ولّد محتوى المراجعة الكامل للدرس: "${lessonTitle}"`,
+      textbookText?.trim() ? `النص المرجعي من الكتاب المدرسي:\n${textbookText.trim().slice(0, 9000)}` : '',
+      textbookImageBase64 ? 'تم إرفاق صورة صفحة من الكتاب المدرسي؛ استخرج منها الأفكار والمفاهيم لبناء الدرس.' : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const contentsPayload =
+      textbookImageBase64 && typeof textbookImageBase64 === 'string' && textbookImageBase64.length < 4_500_000
+        ? {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: textbookImageMimeType || 'image/jpeg',
+                  data: textbookImageBase64,
+                },
+              },
+              { text: promptText },
+            ],
+          }
+        : promptText;
+
+    const lessonResponseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        estimatedMinutes: { type: Type.INTEGER },
+        objectives: { type: Type.ARRAY, items: { type: Type.STRING } },
+        summary: { type: Type.ARRAY, items: { type: Type.STRING } },
+        explanation: {
+          type: Type.OBJECT,
+          properties: {
+            intro: { type: Type.STRING },
+            sections: {
+              type: Type.ARRAY,
+              items: {
                 type: Type.OBJECT,
                 properties: {
-                  intro: { type: Type.STRING },
-                  sections: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        heading: { type: Type.STRING },
-                        body: { type: Type.STRING },
-                        algerianExample: { type: Type.STRING },
-                      },
-                      required: ['heading', 'body', 'algerianExample'],
-                    },
-                  },
+                  heading: { type: Type.STRING },
+                  body: { type: Type.STRING },
+                  algerianExample: { type: Type.STRING },
                 },
-                required: ['intro', 'sections'],
+                required: ['heading', 'body', 'algerianExample'],
               },
-              mindMap: {
+            },
+          },
+          required: ['intro', 'sections'],
+        },
+        keyTerms: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              term: { type: Type.STRING },
+              definition: { type: Type.STRING },
+              category: { type: Type.STRING },
+            },
+            required: ['term', 'definition'],
+          },
+        },
+        timeline: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              date: { type: Type.STRING },
+              event: { type: Type.STRING },
+              significance: { type: Type.STRING },
+            },
+            required: ['date', 'event'],
+          },
+        },
+        mindMap: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING },
+            label: { type: Type.STRING },
+            children: {
+              type: Type.ARRAY,
+              items: {
                 type: Type.OBJECT,
                 properties: {
                   id: { type: Type.STRING },
                   label: { type: Type.STRING },
-                  children: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: { type: Type.STRING },
-                        label: { type: Type.STRING },
-                        note: { type: Type.STRING },
-                        subItems: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      },
-                      required: ['id', 'label', 'subItems'],
-                    },
-                  },
+                  note: { type: Type.STRING },
+                  subItems: { type: Type.ARRAY, items: { type: Type.STRING } },
                 },
-                required: ['id', 'label', 'children'],
-              },
-              flashcards: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    front: { type: Type.STRING },
-                    back: { type: Type.STRING },
-                    hint: { type: Type.STRING },
-                  },
-                  required: ['id', 'front', 'back'],
-                },
-              },
-              mnemonics: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    type: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    content: { type: Type.STRING },
-                    tip: { type: Type.STRING },
-                  },
-                  required: ['type', 'title', 'content'],
-                },
-              },
-              quiz: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    type: { type: Type.STRING },
-                    question: { type: Type.STRING },
-                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    correctAnswer: { type: Type.STRING },
-                    explanation: { type: Type.STRING },
-                  },
-                  required: ['id', 'type', 'question', 'correctAnswer', 'explanation'],
-                },
-              },
-              exercises: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    difficulty: { type: Type.STRING },
-                    examStyle: { type: Type.STRING },
-                    statement: { type: Type.STRING },
-                    steps: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    finalAnswer: { type: Type.STRING },
-                  },
-                  required: ['id', 'difficulty', 'statement', 'steps', 'finalAnswer'],
-                },
-              },
-              visualNotes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    caption: { type: Type.STRING },
-                    items: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          label: { type: Type.STRING },
-                          value: { type: Type.STRING },
-                        },
-                        required: ['label', 'value'],
-                      },
-                    },
-                  },
-                  required: ['title', 'caption', 'items'],
-                },
+                required: ['id', 'label', 'subItems'],
               },
             },
-            required: [
-              'estimatedMinutes',
-              'objectives',
-              'summary',
-              'explanation',
-              'mindMap',
-              'flashcards',
-              'mnemonics',
-              'quiz',
-              'exercises',
-            ],
+          },
+          required: ['id', 'label', 'children'],
+        },
+        flashcards: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              front: { type: Type.STRING },
+              back: { type: Type.STRING },
+              hint: { type: Type.STRING },
+            },
+            required: ['id', 'front', 'back'],
           },
         },
+        mnemonics: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              type: { type: Type.STRING },
+              title: { type: Type.STRING },
+              content: { type: Type.STRING },
+              tip: { type: Type.STRING },
+            },
+            required: ['type', 'title', 'content'],
+          },
+        },
+        commonMistakes: { type: Type.ARRAY, items: { type: Type.STRING } },
+        quiz: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              type: { type: Type.STRING },
+              question: { type: Type.STRING },
+              options: { type: Type.ARRAY, items: { type: Type.STRING } },
+              correctAnswer: { type: Type.STRING },
+              explanation: { type: Type.STRING },
+            },
+            required: ['id', 'type', 'question', 'correctAnswer', 'explanation'],
+          },
+        },
+        exercises: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              difficulty: { type: Type.STRING },
+              examStyle: { type: Type.STRING },
+              statement: { type: Type.STRING },
+              steps: { type: Type.ARRAY, items: { type: Type.STRING } },
+              finalAnswer: { type: Type.STRING },
+            },
+            required: ['id', 'difficulty', 'statement', 'steps', 'finalAnswer'],
+          },
+        },
+        gameData: {
+          type: Type.OBJECT,
+          properties: {
+            matchingPairs: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  left: { type: Type.STRING },
+                  right: { type: Type.STRING },
+                  label: { type: Type.STRING },
+                },
+                required: ['left', 'right'],
+              },
+            },
+            fillSentences: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  sentence: { type: Type.STRING },
+                  answer: { type: Type.STRING },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['sentence', 'answer'],
+              },
+            },
+            tfStatements: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  statement: { type: Type.STRING },
+                  isTrue: { type: Type.BOOLEAN },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['statement', 'isTrue'],
+              },
+            },
+          },
+        },
+      },
+      required: [
+        'estimatedMinutes',
+        'objectives',
+        'summary',
+        'explanation',
+        'mindMap',
+        'flashcards',
+        'mnemonics',
+        'quiz',
+        'exercises',
+      ],
+    };
+
+    try {
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: contentsPayload,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: lessonResponseSchema,
+        },
       });
-      const generated = JSON.parse((response.text ?? '{}').trim());
+      let generated: Record<string, unknown> = {};
+      try {
+        generated = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      } catch {
+        generated = {};
+      }
+
+      const needsRepair =
+        !Array.isArray(generated.summary) ||
+        generated.summary.length < 2 ||
+        !Array.isArray(generated.flashcards) ||
+        generated.flashcards.length < 4 ||
+        !Array.isArray(generated.quiz) ||
+        generated.quiz.length < 4;
+
+      if (needsRepair) {
+        const repairRes = await ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: `أصلح وأكمل بيانات درس "${lessonTitle}" ليكون فيه ملخص (4+ نقاط) وشرح منظم و10 بطاقات و10 أسئلة اختبار.\nالبيانات الحالية:\n${(response.text ?? '{}').slice(0, 7500)}`,
+          config: {
+            systemInstruction: 'أنت مصلح بيانات JSON تعليمية للمنهاج الجزائري.',
+            responseMimeType: 'application/json',
+            responseSchema: lessonResponseSchema,
+          },
+        });
+        generated = JSON.parse((repairRes.text ?? '{}').trim()) as Record<string, unknown>;
+      }
+
       res.json({ lesson: generated });
     } catch (err) {
       const { status, message } = extractGeminiErrorMessage(err);

@@ -9,6 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
+import { LocalAiToggleControl } from '../LocalAiControls';
 
 export type SubjectThemeKey =
   | 'history'
@@ -395,6 +396,8 @@ export const GameStageShell: React.FC<GameStageShellProps> = ({
             <span>{score}</span>
           </div>
 
+          <LocalAiToggleControl variant="inline" showBadge={false} />
+
           <button
             type="button"
             onClick={onToggleMute}
@@ -421,6 +424,8 @@ interface FeedbackBottomSheetProps {
   explanation: string;
   nextLabel: string;
   onNext: () => void;
+  onReviewLesson?: () => void;
+  reviewLessonLabel?: string;
 }
 
 export const FeedbackBottomSheet: React.FC<FeedbackBottomSheetProps> = ({
@@ -430,6 +435,8 @@ export const FeedbackBottomSheet: React.FC<FeedbackBottomSheetProps> = ({
   explanation,
   nextLabel,
   onNext,
+  onReviewLesson,
+  reviewLessonLabel = 'راجع الدرس',
 }) => {
   return (
     <AnimatePresence>
@@ -462,15 +469,26 @@ export const FeedbackBottomSheet: React.FC<FeedbackBottomSheetProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onNext}
-              className={`px-6 py-3 rounded-2xl text-sm font-extrabold text-white shrink-0 min-h-[46px] transition-transform active:scale-[0.97] ${
-                isCorrect ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'
-              }`}
-            >
-              {nextLabel}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {!isCorrect && onReviewLesson && (
+                <button
+                  type="button"
+                  onClick={onReviewLesson}
+                  className="px-4 py-3 rounded-2xl border-2 border-rose-300 dark:border-rose-700 bg-white/90 dark:bg-slate-900/90 text-rose-700 dark:text-rose-200 text-xs sm:text-sm font-extrabold min-h-[46px] hover:bg-white transition-colors"
+                >
+                  {reviewLessonLabel}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onNext}
+                className={`px-6 py-3 rounded-2xl text-sm font-extrabold text-white shrink-0 min-h-[46px] transition-transform active:scale-[0.97] ${
+                  isCorrect ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {nextLabel}
+              </button>
+            </div>
           </div>
         </motion.div>
       )}

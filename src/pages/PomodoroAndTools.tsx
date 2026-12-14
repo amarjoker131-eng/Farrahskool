@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, CheckCircle2, Pause, Play, RotateCcw, Sparkles, Timer } from 'lucide-react';
+import { Bell, BookOpen, CheckCircle2, Pause, Play, RotateCcw, Sparkles, Timer } from 'lucide-react';
 import { openFarahAssistant } from '../components/FarahAssistant';
 import { getSubjectsForStudent } from '../data/curriculumCatalog';
+import { getEnrichedSubjectsForStudent, useLessonRepoRevision } from '../services/lessonRepository';
 import { useVoiceEncouragement } from '../hooks/useVoiceEncouragement';
 import { useActiveProgress, useAppStore } from '../store/useAppStore';
 import type { StudentProfile } from '../types/curriculum';
@@ -13,6 +14,7 @@ interface PomodoroPageProps {
 
 export const PomodoroPage: React.FC<PomodoroPageProps> = ({ profile }) => {
   const progress = useActiveProgress();
+  const repoRev = useLessonRepoRevision();
   const {
     completePomodoro,
     reminderEnabled,
@@ -22,7 +24,16 @@ export const PomodoroPage: React.FC<PomodoroPageProps> = ({ profile }) => {
   } = useAppStore();
   const { encourageEvent } = useVoiceEncouragement();
 
-  const subjects = getSubjectsForStudent(profile.level, profile.grade, profile.stream);
+  const subjects = React.useMemo(
+    () =>
+      getEnrichedSubjectsForStudent(
+        getSubjectsForStudent(profile.level, profile.grade, profile.stream),
+        profile.level,
+        profile.grade,
+        profile.stream
+      ),
+    [profile.level, profile.grade, profile.stream, repoRev]
+  );
   const [selectedSubjectId, setSelectedSubjectId] = useState(subjects[0]?.id ?? '');
   const [phase, setPhase] = useState<'focus' | 'break'>('focus');
   const [secondsLeft, setSecondsLeft] = useState(25 * 60);
@@ -248,7 +259,10 @@ export const PomodoroPage: React.FC<PomodoroPageProps> = ({ profile }) => {
   );
 };
 
-export const SmartMistakeReviewPage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
+export const SmartMistakeReviewPage: React.FC<{
+  onBack: () => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, cardHintOrQuery?: number | string) => void;
+}> = ({ onBack, onReviewLesson }) => {
   const progress = useActiveProgress();
   const clearMistake = useAppStore((s) => s.clearMistake);
 
@@ -318,6 +332,11 @@ export const SmartMistakeReviewPage: React.FC<{ onBack: () => void }> = ({ onBac
               >
                 <div className="flex items-center justify-between text-xs text-amber-700 dark:text-amber-400 font-bold tabular-nums">
                   <span>تكرر الخطأ {rec.wrongCount} مرات</span>
+                  {rec.sourcePage && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ص {rec.sourcePage}
+                    </span>
+                  )}
                 </div>
                 <p className="font-bold text-base">
                   <MathText text={q.question} />
@@ -361,14 +380,28 @@ export const SmartMistakeReviewPage: React.FC<{ onBack: () => void }> = ({ onBac
                   </p>
                 )}
 
-                <button
-                  type="button"
-                  disabled={!userVal}
-                  onClick={handleVerify}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-xs sm:text-sm font-bold disabled:opacity-40 min-h-[44px]"
-                >
-                  تحقق وصحح الخطأ
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={!userVal}
+                    onClick={handleVerify}
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-xs sm:text-sm font-bold disabled:opacity-40 min-h-[44px]"
+                  >
+                    تحقق وصحح الخطأ
+                  </button>
+                  {onReviewLesson && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onReviewLesson(rec.subjectId, rec.lessonId, rec.cardHint ?? q.question)
+                      }
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-bold text-emerald-700 dark:text-emerald-300 hover:border-emerald-500 min-h-[44px]"
+                    >
+                      <BookOpen className="w-4 h-4" />
+                      <span>راجع الدرس</span>
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

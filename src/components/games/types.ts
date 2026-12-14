@@ -23,6 +23,7 @@ export interface GameRoundOutcome {
   totalCount: number;
   xpEarned: number;
   subjectId?: string;
+  lessonIds?: string[];
   mistakes: RoundMistakeDetail[];
   /** For Memory Match or targeted retries: IDs answered cleanly */
   resolvedIds?: string[];

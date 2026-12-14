@@ -21,6 +21,7 @@ interface WhoAmIGameProps {
   onToggleMute: () => void;
   onExit: () => void;
   onFinish: (outcome: GameRoundOutcome) => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
 }
 
 export const WhoAmIGame: React.FC<WhoAmIGameProps> = ({
@@ -30,6 +31,7 @@ export const WhoAmIGame: React.FC<WhoAmIGameProps> = ({
   onToggleMute,
   onExit,
   onFinish,
+  onReviewLesson,
 }) => {
   const [qIdx, setQIdx] = useState(0);
   const [revealedHints, setRevealedHints] = useState(1);
@@ -120,6 +122,7 @@ export const WhoAmIGame: React.FC<WhoAmIGameProps> = ({
       totalCount: questions.length,
       xpEarned: Math.max(12, Math.round(score / 2) + correctCount * 4),
       subjectId: questions[0]?.subjectId,
+      lessonIds: Array.from(new Set(questions.map((q) => q.lessonId))),
       mistakes,
     });
   };
@@ -267,6 +270,11 @@ export const WhoAmIGame: React.FC<WhoAmIGameProps> = ({
         explanation={`${current.explanation}${current.sourcePage ? ` (ص ${current.sourcePage})` : ''}`}
         nextLabel={qIdx < questions.length - 1 ? 'اللغز التالي' : 'عرض النتيجة'}
         onNext={handleNext}
+        onReviewLesson={
+          onReviewLesson
+            ? () => onReviewLesson(current.subjectId, current.lessonId, current.answer)
+            : undefined
+        }
       />
     </GameStageShell>
   );

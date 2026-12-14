@@ -1,4 +1,5 @@
-import { fetchFarahCloudTts, isOnline } from './aiService';
+import { AIOrchestrator } from './AIOrchestrator';
+import { fetchFarahCloudTts } from './aiService';
 import { voiceService } from './voiceService';
 import type { AssistantVoiceSource } from '../types/curriculum';
 
@@ -164,7 +165,7 @@ async function runQueueFromIndex(startIdx: number, myToken: number): Promise<voi
     emit();
 
     const sentence = state.sentences[i];
-    const wantsCloud = currentOpts.voiceSource === 'ai' && isOnline();
+    const wantsCloud = currentOpts.voiceSource === 'ai' && AIOrchestrator.canUseCloudVoice();
     let spokeViaCloud = false;
 
     if (wantsCloud) {
@@ -193,6 +194,10 @@ async function runQueueFromIndex(startIdx: number, myToken: number): Promise<voi
     if (myToken !== queueToken || state.status !== 'playing') return;
 
     if (!spokeViaCloud) {
+      // In online_only mode (local stopped) or while online request is pending, never fall back to local device TTS
+      if (!AIOrchestrator.isLocalFallbackAllowedForSpeech()) {
+        break;
+      }
       state.usingCloudTts = false;
       emit();
       await voiceService.speak(sentence, {
@@ -202,6 +207,7 @@ async function runQueueFromIndex(startIdx: number, myToken: number): Promise<voi
         voiceURI: currentOpts.voiceURI,
         cloudTtsEnabled: false,
         maxWaitMs: 14000,
+        fromQueue: true,
       });
     }
   }
@@ -234,8 +240,13 @@ export const speechQueue = {
   },
 
   async speakLongText(text: string, options: SpeechQueueOptions): Promise<void> {
-    this.stop();
+    AIOrchestrator.stopAllSpeech();
     if (options.muted || options.volume <= 0) return;
+
+    const wantsCloud = options.voiceSource === 'ai' && AIOrchestrator.canUseCloudVoice();
+    if (!wantsCloud && !AIOrchestrator.isLocalFallbackAllowedForSpeech()) {
+      return;
+    }
 
     const sentences = splitIntoSentences(text);
     if (sentences.length === 0) return;
@@ -248,7 +259,7 @@ export const speechQueue = {
       activeMessageId: options.messageId ?? null,
       sentences,
       currentIndex: 0,
-      usingCloudTts: options.voiceSource === 'ai' && isOnline(),
+      usingCloudTts: wantsCloud,
     };
     emit();
 
@@ -324,3 +335,6 @@ export const speechQueue = {
     resolveCurrentRun = null;
   },
 };
+
+AIOrchestrator.registerAudioStopper(() => speechQueue.stop());
+

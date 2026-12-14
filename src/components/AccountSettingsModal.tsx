@@ -1,14 +1,17 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bot,
+  BotOff,
   Check,
   CheckCircle2,
   Copy,
   Eye,
   EyeOff,
+  Globe,
   GraduationCap,
   KeyRound,
+  Layers,
   Loader2,
   Lock,
   Mic,
@@ -18,6 +21,7 @@ import {
   RefreshCw,
   Settings,
   ShieldCheck,
+  Smartphone,
   Sun,
   Trash2,
   Type as TypeIcon,
@@ -45,6 +49,11 @@ import {
   saveUserApiKey,
   validateCustomBaseUrl,
 } from '../services/aiKeyVault';
+import {
+  AIOrchestrator,
+  NO_ONLINE_RESPONDER_MESSAGE,
+  useAiOrchestrator,
+} from '../services/AIOrchestrator';
 import { fetchAvailableModels, testConfiguredAiConnection } from '../services/aiService';
 import { type UnifiedVoiceInfo, voiceService } from '../services/voiceService';
 import {
@@ -57,11 +66,14 @@ import {
 import type {
   AiModelOption,
   AiProviderId,
+  AiResponderMode,
   EducationLevel,
   HighSchoolStream,
   StudentProfile,
   VoiceEncouragementMode,
 } from '../types/curriculum';
+import { listAllManagedLessons, useLessonRepoRevision } from '../services/lessonRepository';
+import { ContentManagerModal } from './ContentManagerModal';
 import { PWAInstallButton } from './PWAInstallButton';
 
 const FONT_SCALES: Array<{ scale: FontScale; label: string }> = [
@@ -74,6 +86,7 @@ const FONT_SCALES: Array<{ scale: FontScale; label: string }> = [
 interface AccountSettingsModalProps {
   isOpen: boolean;
   activeProfile: StudentProfile;
+  initialFocusSection?: 'ai_api' | 'content' | null;
   onClose: () => void;
   onSwitchDone: () => void;
   onCreateNewAccount: () => void;
@@ -84,6 +97,7 @@ interface AccountSettingsModalProps {
 export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   isOpen,
   activeProfile,
+  initialFocusSection = null,
   onClose,
   onSwitchDone,
   onCreateNewAccount,
@@ -109,6 +123,11 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   const voicePrefs = useVoicePrefs();
   const assistantPrefs = useAssistantPrefs();
   const aiConfig = useAiConfig();
+  const orchestrator = useAiOrchestrator();
+  const repoRev = useLessonRepoRevision();
+  const aiSectionRef = useRef<HTMLElement | null>(null);
+  const contentSectionRef = useRef<HTMLElement | null>(null);
+  const [showContentManager, setShowContentManager] = useState(false);
 
   const [level, setLevel] = useState<EducationLevel>(activeProfile.level);
   const [grade, setGrade] = useState<number>(activeProfile.grade);
@@ -140,6 +159,18 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
     text: string;
     diagnostic?: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !initialFocusSection) return;
+    const t = window.setTimeout(() => {
+      if (initialFocusSection === 'ai_api') {
+        aiSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (initialFocusSection === 'content') {
+        contentSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 120);
+    return () => window.clearTimeout(t);
+  }, [isOpen, initialFocusSection]);
 
   const loadModelsForProvider = useCallback(
     async (params: {
@@ -646,6 +677,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
 
                   <button
                     type="button"
+                    disabled={!orchestrator.localEnabled}
                     onClick={() => {
                       voiceService.unlockSpeechOnGesture();
                       void voiceService
@@ -666,12 +698,18 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                           }
                         });
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold min-h-[34px] shadow-sm"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-45 text-white text-xs font-extrabold min-h-[34px] shadow-sm"
                   >
                     <Play className="w-3.5 h-3.5" />
                     <span>جرّب الصوت</span>
                   </button>
                 </div>
+
+                {!orchestrator.localEnabled && (
+                  <p className="text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                    التشجيع الصوتي المحلي متوقف حالياً لأن الذكاء المحلي معطّل (وضع إنترنت فقط).
+                  </p>
+                )}
 
                 {/* Volume & Rate Sliders */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -970,7 +1008,11 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
           </section>
 
           {/* 3c. AI Provider & Personal API Key (BYOK) */}
-          <section className="space-y-3.5 pt-4 border-t border-slate-100 dark:border-slate-800">
+          <section
+            id="ai-api-settings-section"
+            ref={aiSectionRef}
+            className="space-y-3.5 pt-4 border-t border-slate-100 dark:border-slate-800"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="flex items-center gap-2 text-sm font-extrabold text-slate-900 dark:text-white">
                 <KeyRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
@@ -980,6 +1022,126 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 {getProviderCatalogEntry(aiConfig.provider).name}
                 {aiConfig.provider !== 'app_server' && aiConfig.model ? ` · ${aiConfig.model}` : ''}
               </span>
+            </div>
+
+            {/* Single Responder & Local AI Control Card */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {orchestrator.localEnabled ? (
+                    <Bot className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <BotOff className="w-4 h-4 text-slate-400 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-slate-900 dark:text-white">
+                      تشغيل الذكاء المحلي (مصدر واحد للرد)
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      التشجيع الصوتي الجاهز، صوت الجهاز، والردود المحلية دون إنترنت
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={orchestrator.localEnabled}
+                  aria-label={orchestrator.localEnabled ? 'إيقاف الذكاء المحلي' : 'تفعيل الذكاء المحلي'}
+                  onClick={() => AIOrchestrator.toggleLocalAi({ showToast: true })}
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors ${
+                    orchestrator.localEnabled
+                      ? 'bg-emerald-600 border-emerald-600'
+                      : 'bg-slate-200 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                      orchestrator.localEnabled ? '-translate-x-6' : '-translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* 3-Mode Responder Selector */}
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    {
+                      id: 'auto' as AiResponderMode,
+                      label: 'تلقائي',
+                      sub: 'متصل أو محلي',
+                    },
+                    {
+                      id: 'online_only' as AiResponderMode,
+                      label: 'إنترنت فقط',
+                      sub: 'إيقاف المحلي',
+                    },
+                    {
+                      id: 'local_only' as AiResponderMode,
+                      label: 'محلي فقط',
+                      sub: 'دون إنترنت',
+                    },
+                  ] as const
+                ).map((m) => {
+                  const active = orchestrator.aiMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => AIOrchestrator.setAiMode(m.id, { showToast: true })}
+                      className={`px-2 py-2 rounded-xl border text-center transition-colors min-h-[44px] ${
+                        active
+                          ? 'bg-indigo-600 border-indigo-600 text-white'
+                          : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      <span className="block text-xs font-extrabold">{m.label}</span>
+                      <span
+                        className={`block text-[10px] ${
+                          active ? 'text-indigo-100' : 'text-slate-400'
+                        }`}
+                      >
+                        {m.sub}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Active Source Live Status */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold pt-0.5">
+                <span className="text-slate-500 dark:text-slate-400">المصدر النشط حالياً:</span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border ${
+                    orchestrator.activeSource === 'online'
+                      ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-200'
+                      : orchestrator.activeSource === 'local'
+                        ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                        : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                  }`}
+                >
+                  {orchestrator.activeSource === 'online' ? (
+                    <>
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>🌐 متصل (نموذج الإنترنت)</span>
+                    </>
+                  ) : orchestrator.activeSource === 'local' ? (
+                    <>
+                      <Smartphone className="w-3.5 h-3.5" />
+                      <span>📱 محلي (دون تداخل)</span>
+                    </>
+                  ) : (
+                    <span>⚠️ لا يوجد ذكاء متصل</span>
+                  )}
+                </span>
+              </div>
+
+              {orchestrator.activeSource === 'none' && (
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 px-3 py-2 text-[11px] font-bold text-amber-900 dark:text-amber-100">
+                  {NO_ONLINE_RESPONDER_MESSAGE} — يمكنك إضافة مفتاحك أدناه أو تفعيل المحلي.
+                </div>
+              )}
             </div>
 
             {(() => {
@@ -999,6 +1161,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                     provider: 'app_server',
                     model: '',
                   });
+                  void AIOrchestrator.refreshCapabilities();
                   return;
                 }
 
@@ -1054,6 +1217,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                     customBaseUrl: '',
                     persistKeyOnDevice: persistKeyDraft,
                   });
+                  void AIOrchestrator.refreshCapabilities();
                   setAiStatusFeedback({
                     type: 'success',
                     text: 'تم تفعيل الخادم الافتراضي للتطبيق.',
@@ -1110,6 +1274,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                   customBaseUrl: customBaseUrlDraft.trim().replace(/\/+$/, ''),
                   persistKeyOnDevice: persistKeyDraft,
                 });
+                void AIOrchestrator.refreshCapabilities();
 
                 if (fetchedList.length > 0 || finalModel) {
                   setAiStatusFeedback({
@@ -1166,6 +1331,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 });
                 setAiProviderDraft('app_server');
                 setAiModelDraft('');
+                void AIOrchestrator.refreshCapabilities();
                 setAiStatusFeedback({
                   type: 'success',
                   text: 'تم مسح المفتاح نهائياً من الجهاز والعودة إلى الخادم الافتراضي.',
@@ -1484,6 +1650,43 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
             })()}
           </section>
 
+          {/* 3d. Content & Lesson Sources Management */}
+          <section
+            id="content-management-section"
+            ref={contentSectionRef}
+            className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-2 text-sm font-extrabold text-slate-900 dark:text-white">
+                <Layers className="w-4 h-4 text-emerald-600" />
+                <span>إدارة المحتوى ومصادر الدروس</span>
+              </h3>
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums">
+                {(() => {
+                  void repoRev;
+                  const customCount = listAllManagedLessons().filter(
+                    (l) => l.hasUpdated || l.hasAi
+                  ).length;
+                  return customCount > 0 ? `${customCount} درساً محدّثاً/مولّداً` : 'الكتاب الرسمي';
+                })()}
+              </span>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed flex-1 min-w-[200px]">
+                عدّل الدروس، راجع أو اعتمد مسودات الذكاء الاصطناعي، استرجع الإصدارات السابقة، أو استورد كتب PDF وملفات JSON دون المساس بنسخة الكتاب الرسمي.
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowContentManager(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold min-h-[42px] shrink-0"
+              >
+                <Layers className="w-4 h-4" />
+                <span>فتح إدارة المحتوى</span>
+              </button>
+            </div>
+          </section>
+
           {/* 4. App & Display Settings */}
           <section className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
             <h3 className="text-xs font-extrabold text-slate-500 dark:text-slate-400">
@@ -1535,6 +1738,12 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
           </section>
         </div>
       </div>
+
+      <ContentManagerModal
+        isOpen={showContentManager}
+        profile={activeProfile}
+        onClose={() => setShowContentManager(false)}
+      />
     </div>
   );
 };

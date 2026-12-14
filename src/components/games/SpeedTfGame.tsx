@@ -20,6 +20,7 @@ interface SpeedTfGameProps {
   onToggleMute: () => void;
   onExit: () => void;
   onFinish: (outcome: GameRoundOutcome) => void;
+  onReviewLesson?: (subjectId: string, lessonId: string, hintText?: string) => void;
 }
 
 export const SpeedTfGame: React.FC<SpeedTfGameProps> = ({
@@ -29,6 +30,7 @@ export const SpeedTfGame: React.FC<SpeedTfGameProps> = ({
   onToggleMute,
   onExit,
   onFinish,
+  onReviewLesson,
 }) => {
   const initialTime = difficulty === 'easy' ? 60 : difficulty === 'medium' ? 45 : 35;
 
@@ -42,6 +44,11 @@ export const SpeedTfGame: React.FC<SpeedTfGameProps> = ({
   const [celebrate, setCelebrate] = useState(false);
   const [shakeCard, setShakeCard] = useState(false);
   const [lastFlash, setLastFlash] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [lastWrongItem, setLastWrongItem] = useState<{
+    subjectId: string;
+    lessonId: string;
+    statement: string;
+  } | null>(null);
   const [mistakes, setMistakes] = useState<RoundMistakeDetail[]>([]);
   const finishedRef = useRef(false);
   const { encourageAnswer, encourageEvent } = useVoiceEncouragement();
@@ -65,6 +72,7 @@ export const SpeedTfGame: React.FC<SpeedTfGameProps> = ({
       totalCount: Math.max(1, finalAnswered),
       xpEarned: Math.max(10, finalCorrect * 6 + 5),
       subjectId: questions[0]?.subjectId,
+      lessonIds: Array.from(new Set(questions.map((q) => q.lessonId))),
       mistakes: finalMistakes,
     });
   };
@@ -113,12 +121,18 @@ export const SpeedTfGame: React.FC<SpeedTfGameProps> = ({
       setCelebrate(true);
       window.setTimeout(() => setCelebrate(false), 550);
       setLastFlash({ ok: true, msg: `صحيح! +${gained} نقطة` });
+      setLastWrongItem(null);
     } else {
       playGameSound('wrong', muted);
       setHearts((h) => Math.max(0, h - 1));
       setShakeCard(true);
       window.setTimeout(() => setShakeCard(false), 280);
       setLastFlash({ ok: false, msg: current.explanation });
+      setLastWrongItem({
+        subjectId: current.subjectId,
+        lessonId: current.lessonId,
+        statement: current.statement,
+      });
       nextMistakes = [
         ...mistakes,
         {
@@ -241,7 +255,7 @@ export const SpeedTfGame: React.FC<SpeedTfGameProps> = ({
           </div>
 
           <div
-            className={`shrink-0 rounded-2xl border px-4 py-2.5 text-xs sm:text-sm font-bold min-h-[44px] flex items-center ${
+            className={`shrink-0 rounded-2xl border px-3.5 py-2 text-xs sm:text-sm font-bold min-h-[44px] flex items-center justify-between gap-2 ${
               lastFlash
                 ? lastFlash.ok
                   ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
@@ -249,9 +263,24 @@ export const SpeedTfGame: React.FC<SpeedTfGameProps> = ({
                 : 'bg-white/80 dark:bg-slate-900/80 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400'
             }`}
           >
-            <span className="truncate">
+            <span className="truncate flex-1">
               {lastFlash?.msg ?? 'اختر صحيح أو خطأ بأقصى سرعة قبل انتهاء الوقت'}
             </span>
+            {lastFlash && !lastFlash.ok && lastWrongItem && onReviewLesson && (
+              <button
+                type="button"
+                onClick={() =>
+                  onReviewLesson(
+                    lastWrongItem.subjectId,
+                    lastWrongItem.lessonId,
+                    lastWrongItem.statement
+                  )
+                }
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-slate-800 text-rose-700 dark:text-rose-200 border border-rose-300 dark:border-rose-700 text-[11px] font-extrabold hover:bg-white"
+              >
+                راجع الدرس
+              </button>
+            )}
           </div>
         </div>
       </div>

@@ -1,13 +1,10 @@
 import React, { useState } from 'react';
 import { Loader2, Mic, MicOff, Send, Sparkles } from 'lucide-react';
-import {
-  askSocraticTutor,
-  evaluateFeynmanExplanation,
-  type FeynmanResult,
-  type TutorMessage,
-} from '../../services/aiClient';
+import { type FeynmanResult, type TutorMessage } from '../../services/aiClient';
+import { AIOrchestrator, useAiOrchestrator } from '../../services/AIOrchestrator';
 import { useAppStore } from '../../store/useAppStore';
 import type { CurriculumLesson, CurriculumSubject, StudentProfile } from '../../types/curriculum';
+import { LocalAiToggleControl, OnlineUnavailableNotice } from '../LocalAiControls';
 import { MathText } from '../MathText';
 
 interface SocraticTutorPanelProps {
@@ -22,6 +19,7 @@ export const SocraticTutorPanel: React.FC<SocraticTutorPanelProps> = ({
   lesson,
 }) => {
   const addXp = useAppStore((s) => s.addXp);
+  const orchestrator = useAiOrchestrator();
   const [messages, setMessages] = useState<TutorMessage[]>([
     {
       role: 'assistant',
@@ -31,6 +29,7 @@ export const SocraticTutorPanel: React.FC<SocraticTutorPanelProps> = ({
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [needsSettings, setNeedsSettings] = useState(false);
 
   const lessonText = [
     lesson.explanation.intro,
@@ -57,10 +56,12 @@ export const SocraticTutorPanel: React.FC<SocraticTutorPanelProps> = ({
     setMessages(nextMessages);
     setInput('');
     setError('');
+    setNeedsSettings(false);
     setLoading(true);
 
     try {
-      const reply = await askSocraticTutor({
+      const reply = await AIOrchestrator.askSocraticTutor({
+        channelKey: 'lesson_tools_tutor',
         studentName: profile.name,
         level: profile.level,
         grade: profile.grade,
@@ -71,12 +72,16 @@ export const SocraticTutorPanel: React.FC<SocraticTutorPanelProps> = ({
         lessonExplanation: lessonText,
         strictBookOnly: lesson.strictBookOnly,
         sourcePage: lesson.sourcePage,
+        lesson,
         messages: nextMessages,
       });
       setMessages([...nextMessages, { role: 'assistant', content: reply }]);
       addXp(10, subject.id, 1);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر الاتصال بالمعلم الذكي.');
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setError(err instanceof Error ? err.message : 'تعذر الاتصال بالمعلم الذكي.');
+        setNeedsSettings(AIOrchestrator.needsSettingsFromError(err));
+      }
     } finally {
       setLoading(false);
     }
@@ -146,10 +151,23 @@ export const SocraticTutorPanel: React.FC<SocraticTutorPanelProps> = ({
         )}
       </div>
 
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+          مصدر إجابة المعلم الذكي:
+        </span>
+        <LocalAiToggleControl variant="inline" showBadge />
+      </div>
+
+      {orchestrator.activeSource === 'none' && !error && <OnlineUnavailableNotice />}
+
       {error && (
-        <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
-          {error}
-        </div>
+        needsSettings ? (
+          <OnlineUnavailableNotice message={error} />
+        ) : (
+          <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+            {error}
+          </div>
+        )
       )}
 
       <form
@@ -213,10 +231,12 @@ export const FeynmanPanel: React.FC<FeynmanPanelProps> = ({
   lesson,
 }) => {
   const { addXp, unlockBadge } = useAppStore();
+  const orchestrator = useAiOrchestrator();
   const [explanation, setExplanation] = useState('');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<FeynmanResult | null>(null);
   const [error, setError] = useState('');
+  const [needsSettings, setNeedsSettings] = useState(false);
   const [listening, setListening] = useState(false);
 
   const speechCtor =
@@ -236,7 +256,9 @@ export const FeynmanPanel: React.FC<FeynmanPanelProps> = ({
       setListening(false);
       return;
     }
+    AIOrchestrator.stopAllSpeech();
     setError('');
+    setNeedsSettings(false);
     const recognition = new speechCtor();
     recognition.lang = subject.language === 'fr' ? 'fr-FR' : subject.language === 'en' ? 'en-US' : 'ar-DZ';
     recognition.interimResults = false;
@@ -259,21 +281,27 @@ export const FeynmanPanel: React.FC<FeynmanPanelProps> = ({
       return;
     }
     setError('');
+    setNeedsSettings(false);
     setLoading(true);
     try {
-      const res = await evaluateFeynmanExplanation({
+      const res = await AIOrchestrator.evaluateFeynman({
+        channelKey: 'lesson_tools_feynman',
         studentName: profile.name,
         level: profile.level,
         grade: profile.grade,
         lessonTitle: lesson.title,
         lessonSummary: lesson.summary,
         studentExplanation: explanation,
+        lesson,
       });
       setResult(res);
       addXp(25, subject.id, 3);
       unlockBadge('feynman_pro');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر تقييم الشرح حالياً.');
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setError(err instanceof Error ? err.message : 'تعذر تقييم الشرح حالياً.');
+        setNeedsSettings(AIOrchestrator.needsSettingsFromError(err));
+      }
     } finally {
       setLoading(false);
     }
@@ -319,10 +347,16 @@ export const FeynmanPanel: React.FC<FeynmanPanelProps> = ({
         </div>
       </form>
 
+      {orchestrator.activeSource === 'none' && !error && <OnlineUnavailableNotice />}
+
       {error && (
-        <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
-          {error}
-        </div>
+        needsSettings ? (
+          <OnlineUnavailableNotice message={error} />
+        ) : (
+          <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+            {error}
+          </div>
+        )
       )}
 
       {result && (

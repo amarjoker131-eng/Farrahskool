@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Bot,
   Clock,
+  Gamepad2,
   HelpCircle,
   Layers,
   Loader2,
@@ -22,14 +23,13 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import {
-  askSocraticTutor,
-  evaluateFeynmanExplanation,
-  type FeynmanResult,
-  type TutorMessage,
-} from '../../services/aiClient';
+import { type FeynmanResult, type TutorMessage } from '../../services/aiClient';
+import { AIOrchestrator, useAiOrchestrator } from '../../services/AIOrchestrator';
+import { findRelevantCardIndex } from '../../services/lessonRepository';
+import { generateUnifiedQuizQuestions } from '../../services/questionGenerator';
 import { useVoiceEncouragement } from '../../hooks/useVoiceEncouragement';
 import { formatNextReviewLabel, isCardDue } from '../../services/sm2';
+import { OnlineUnavailableNotice } from '../LocalAiControls';
 import { useActiveProgress, useAppStore } from '../../store/useAppStore';
 import type {
   CurriculumLesson,
@@ -78,6 +78,8 @@ interface ReviewTheaterProps {
   onBackToLesson: () => void;
   onOpenGlobalMistakes: () => void;
   onSpeechTextChange?: (text: string) => void;
+  onReviewLessonCard?: (cardIndex: number) => void;
+  onPlayGamesForLesson?: () => void;
 }
 
 /* ============================================================================
@@ -304,13 +306,33 @@ const FlashcardsTheater: React.FC<{
  * 2. Quick Quiz Theater (GameShell 3-Zone Style + Result Summary)
  * ==========================================================================*/
 const QuizTheater: React.FC<{
+  profile: StudentProfile;
   subjectId: string;
   lesson: CurriculumLesson;
   theme: SubjectThemeConfig;
   onReviewMistakes: () => void;
   onSpeechTextChange?: (text: string) => void;
-}> = ({ subjectId, lesson, theme, onReviewMistakes, onSpeechTextChange }) => {
-  const questions = lesson.quiz;
+  onReviewLessonCard?: (cardIndex: number) => void;
+}> = ({
+  profile,
+  subjectId,
+  lesson,
+  theme,
+  onReviewMistakes,
+  onSpeechTextChange,
+  onReviewLessonCard,
+}) => {
+  const progress = useActiveProgress();
+  const questions = useMemo(
+    () =>
+      generateUnifiedQuizQuestions(lesson, progress, {
+        level: profile.level,
+        limit: 12,
+      }),
+    // Only rebuild deck when lesson/source changes so answering doesn't reorder mid-quiz
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lesson, profile.level]
+  );
   const recordQuizAnswer = useAppStore((s) => s.recordQuizAnswer);
   const { encourageAnswer, encourageEvent, resetStreak } = useVoiceEncouragement();
 
@@ -728,6 +750,18 @@ const QuizTheater: React.FC<{
         explanation={question.explanation}
         nextLabel={currentIdx < questions.length - 1 ? 'السؤال التالي' : 'عرض النتيجة'}
         onNext={handleNext}
+        onReviewLesson={
+          !isCorrect && onReviewLessonCard
+            ? () => {
+                const idx =
+                  typeof question.cardHint === 'number'
+                    ? question.cardHint
+                    : findRelevantCardIndex(lesson, profile.level, question.question);
+                onReviewLessonCard(idx);
+              }
+            : undefined
+        }
+        reviewLessonLabel="راجع الدرس"
       />
     </div>
   );
@@ -753,11 +787,13 @@ const FeynmanTheater: React.FC<{
   theme: SubjectThemeConfig;
 }> = ({ profile, subject, lesson, theme }) => {
   const { addXp, unlockBadge } = useAppStore();
+  const orchestrator = useAiOrchestrator();
   const [explanation, setExplanation] = useState('');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<FeynmanResult | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [error, setError] = useState('');
+  const [needsSettings, setNeedsSettings] = useState(false);
   const [listening, setListening] = useState(false);
 
   const speechCtor =
@@ -777,7 +813,9 @@ const FeynmanTheater: React.FC<{
       setListening(false);
       return;
     }
+    AIOrchestrator.stopAllSpeech();
     setError('');
+    setNeedsSettings(false);
     const rec = new speechCtor();
     rec.lang = subject.language === 'fr' ? 'fr-FR' : subject.language === 'en' ? 'en-US' : 'ar-DZ';
     rec.interimResults = false;
@@ -798,22 +836,28 @@ const FeynmanTheater: React.FC<{
       return;
     }
     setError('');
+    setNeedsSettings(false);
     setLoading(true);
     try {
-      const res = await evaluateFeynmanExplanation({
+      const res = await AIOrchestrator.evaluateFeynman({
+        channelKey: 'theater_feynman',
         studentName: profile.name,
         level: profile.level,
         grade: profile.grade,
         lessonTitle: lesson.title,
         lessonSummary: lesson.summary,
         studentExplanation: explanation,
+        lesson,
       });
       setResult(res);
       setSheetOpen(true);
       addXp(25, subject.id, 3);
       unlockBadge('feynman_pro');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر تقييم الشرح حالياً.');
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setError(err instanceof Error ? err.message : 'تعذر تقييم الشرح حالياً.');
+        setNeedsSettings(AIOrchestrator.needsSettingsFromError(err));
+      }
     } finally {
       setLoading(false);
     }
@@ -835,10 +879,21 @@ const FeynmanTheater: React.FC<{
           placeholder="اكتب شرحك هنا بكلمات بسيطة وواضحة..."
           className="flex-1 w-full rounded-3xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 text-sm sm:text-base leading-relaxed resize-none focus:outline-none focus:border-emerald-500"
         />
+        {orchestrator.activeSource === 'none' && !error && (
+          <div className="shrink-0 mt-1.5">
+            <OnlineUnavailableNotice />
+          </div>
+        )}
         {error && (
-          <p className="shrink-0 mt-1.5 text-xs font-bold text-rose-600 dark:text-rose-400 px-1">
-            {error}
-          </p>
+          needsSettings ? (
+            <div className="shrink-0 mt-1.5">
+              <OnlineUnavailableNotice message={error} />
+            </div>
+          ) : (
+            <p className="shrink-0 mt-1.5 text-xs font-bold text-rose-600 dark:text-rose-400 px-1">
+              {error}
+            </p>
+          )
         )}
       </div>
 
@@ -958,11 +1013,14 @@ const FeynmanTheater: React.FC<{
  * 4. Lesson Mistakes Theater ("مراجعة الأخطاء")
  * ==========================================================================*/
 const LessonMistakesTheater: React.FC<{
+  profile: StudentProfile;
   subjectId: string;
-  lessonId: string;
+  lesson: CurriculumLesson;
   theme: SubjectThemeConfig;
   onGoToQuiz: () => void;
-}> = ({ subjectId, lessonId, theme, onGoToQuiz }) => {
+  onReviewLessonCard?: (cardIndex: number) => void;
+}> = ({ profile, subjectId, lesson, theme, onGoToQuiz, onReviewLessonCard }) => {
+  const lessonId = lesson.id;
   const progress = useActiveProgress();
   const clearMistake = useAppStore((s) => s.clearMistake);
 
@@ -1097,6 +1155,18 @@ const LessonMistakesTheater: React.FC<{
         explanation={q.explanation}
         nextLabel={ok ? 'إزالة من الأخطاء والمتابعة' : 'فهمت، التالي'}
         onNext={handleNext}
+        onReviewLesson={
+          !ok && onReviewLessonCard
+            ? () => {
+                const targetIdx =
+                  typeof rec.cardHint === 'number'
+                    ? rec.cardHint
+                    : findRelevantCardIndex(lesson, profile.level, q.question);
+                onReviewLessonCard(targetIdx);
+              }
+            : undefined
+        }
+        reviewLessonLabel="راجع الدرس"
       />
     </div>
   );
@@ -1112,6 +1182,7 @@ const TutorTheater: React.FC<{
   theme: SubjectThemeConfig;
 }> = ({ profile, subject, lesson, theme }) => {
   const addXp = useAppStore((s) => s.addXp);
+  const orchestrator = useAiOrchestrator();
   const [messages, setMessages] = useState<TutorMessage[]>([
     {
       role: 'assistant',
@@ -1121,6 +1192,7 @@ const TutorTheater: React.FC<{
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [needsSettings, setNeedsSettings] = useState(false);
 
   const lessonText = [
     lesson.explanation.intro,
@@ -1143,9 +1215,11 @@ const TutorTheater: React.FC<{
     setMessages(nextMessages);
     setInput('');
     setError('');
+    setNeedsSettings(false);
     setLoading(true);
     try {
-      const reply = await askSocraticTutor({
+      const reply = await AIOrchestrator.askSocraticTutor({
+        channelKey: 'theater_tutor',
         studentName: profile.name,
         level: profile.level,
         grade: profile.grade,
@@ -1156,12 +1230,16 @@ const TutorTheater: React.FC<{
         lessonExplanation: lessonText,
         strictBookOnly: lesson.strictBookOnly,
         sourcePage: lesson.sourcePage,
+        lesson,
         messages: nextMessages,
       });
       setMessages([...nextMessages, { role: 'assistant', content: reply }]);
       addXp(10, subject.id, 1);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر الاتصال بالمعلم الذكي.');
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setError(err instanceof Error ? err.message : 'تعذر الاتصال بالمعلم الذكي.');
+        setNeedsSettings(AIOrchestrator.needsSettingsFromError(err));
+      }
     } finally {
       setLoading(false);
     }
@@ -1194,6 +1272,7 @@ const TutorTheater: React.FC<{
 
       {/* Scrollable Chat History ONLY */}
       <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar rounded-3xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5">
+        {orchestrator.activeSource === 'none' && !error && <OnlineUnavailableNotice />}
         {messages.map((m, idx) => (
           <div key={idx} className={`flex ${m.role === 'user' ? 'justify-start' : 'justify-end'}`}>
             <div
@@ -1216,9 +1295,13 @@ const TutorTheater: React.FC<{
           </div>
         )}
         {error && (
-          <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-600">
-            {error}
-          </div>
+          needsSettings ? (
+            <OnlineUnavailableNotice message={error} />
+          ) : (
+            <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-600">
+              {error}
+            </div>
+          )
         )}
       </div>
 
@@ -1436,6 +1519,8 @@ export const ReviewTheater: React.FC<ReviewTheaterProps> = ({
   onChangeMode,
   onOpenGlobalMistakes,
   onSpeechTextChange,
+  onReviewLessonCard,
+  onPlayGamesForLesson,
 }) => {
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
@@ -1461,6 +1546,16 @@ export const ReviewTheater: React.FC<ReviewTheaterProps> = ({
               </button>
             );
           })}
+          {onPlayGamesForLesson && (
+            <button
+              type="button"
+              onClick={onPlayGamesForLesson}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-200 text-xs font-extrabold whitespace-nowrap shrink-0 min-h-[40px] hover:bg-indigo-100"
+            >
+              <Gamepad2 className="w-3.5 h-3.5 shrink-0" />
+              <span>ألعاب هذا الدرس</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1475,6 +1570,7 @@ export const ReviewTheater: React.FC<ReviewTheaterProps> = ({
 
       {activeMode === 'quiz' && (
         <QuizTheater
+          profile={profile}
           subjectId={subject.id}
           lesson={lesson}
           theme={theme}
@@ -1489,6 +1585,7 @@ export const ReviewTheater: React.FC<ReviewTheaterProps> = ({
             }
           }}
           onSpeechTextChange={onSpeechTextChange}
+          onReviewLessonCard={onReviewLessonCard}
         />
       )}
 
@@ -1503,10 +1600,12 @@ export const ReviewTheater: React.FC<ReviewTheaterProps> = ({
 
       {activeMode === 'mistakes' && (
         <LessonMistakesTheater
+          profile={profile}
           subjectId={subject.id}
-          lessonId={lesson.id}
+          lesson={lesson}
           theme={theme}
           onGoToQuiz={() => onChangeMode('quiz')}
+          onReviewLessonCard={onReviewLessonCard}
         />
       )}
 

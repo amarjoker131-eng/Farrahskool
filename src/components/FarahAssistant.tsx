@@ -32,17 +32,18 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import farahMascotImg from '../assets/images/farah_mascot_guide_1797171061656.jpg';
 import {
+  AIOrchestrator,
+  NO_ONLINE_RESPONDER_MESSAGE,
+  useAiOrchestrator,
+} from '../services/AIOrchestrator';
+import {
   AiProviderError,
-  analyzeMistakesWithFarah,
-  evaluateOralAnswer,
   getSafeAiFirstName,
-  isOnline,
   type OralQuestionResult,
-  requestOralQuestion,
-  streamFarahChat,
 } from '../services/aiService';
 import { speechInputService } from '../services/speechInputService';
 import { speechQueue, type SpeechQueueState } from '../services/speechQueue';
+import { LocalAiToggleControl, OnlineUnavailableNotice } from './LocalAiControls';
 import {
   useAppStore,
   useAssistantPrefs,
@@ -123,9 +124,11 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
     message: string;
     diagnostic?: string;
     isInfo?: boolean;
+    needsSettings?: boolean;
   } | null>(null);
   const [copiedDiag, setCopiedDiag] = useState(false);
-  const [online, setOnline] = useState(() => isOnline());
+  const orchestrator = useAiOrchestrator();
+  const online = orchestrator.online;
   const [showMicConsent, setShowMicConsent] = useState(false);
   const [pendingMicVoiceMode, setPendingMicVoiceMode] = useState(false);
 
@@ -201,10 +204,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
     [avoidBottomCta]
   );
 
-  // Subscribe to online/offline, speechQueue, FAB suppression/avoidance & auto-switch toast
+  // Subscribe to speechQueue, FAB suppression/avoidance & auto-switch toast
   useEffect(() => {
-    const onOnline = () => setOnline(true);
-    const onOffline = () => setOnline(false);
     const onSuppress = (ev: Event) => {
       const flag = Boolean((ev as CustomEvent<boolean>).detail);
       setSuppressFabCount((c) => Math.max(0, c + (flag ? 1 : -1)));
@@ -222,16 +223,12 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       }
     };
 
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
     window.addEventListener('farah-fab:suppress', onSuppress);
     window.addEventListener('farah-fab:avoid-bottom', onAvoidBottom);
     window.addEventListener('farah-ai:model-switched', onModelSwitched);
     const unsubQueue = speechQueue.subscribe(setQueueState);
 
     return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
       window.removeEventListener('farah-fab:suppress', onSuppress);
       window.removeEventListener('farah-fab:avoid-bottom', onAvoidBottom);
       window.removeEventListener('farah-ai:model-switched', onModelSwitched);
@@ -286,9 +283,11 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
   const speakTextWithFarah = useCallback(
     (text: string, messageId?: string) => {
       if (!text.trim() || voicePrefs.appMuted || voicePrefs.volume <= 0) return;
+      if (orchestrator.activeSource === 'none') return;
       void speechQueue.speakLongText(text, {
         messageId,
-        voiceSource: assistantPrefs.voiceSource,
+        voiceSource:
+          orchestrator.aiMode === 'local_only' ? 'device' : assistantPrefs.voiceSource,
         rate: assistantPrefs.speechRate,
         volume: voicePrefs.volume,
         voiceURI: voicePrefs.voiceURI,
@@ -296,6 +295,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       });
     },
     [
+      orchestrator.activeSource,
+      orchestrator.aiMode,
       assistantPrefs.voiceSource,
       assistantPrefs.speechRate,
       voicePrefs.appMuted,
@@ -307,20 +308,21 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
   const guardCanCallAi = useCallback((): boolean => {
     setErrorBanner(null);
     setCopiedDiag(false);
-    if (!online) {
-      setErrorBanner({
-        message: 'أنت الآن بدون إنترنت. تتوقف فرح الذكية مؤقتاً وتبقى الدروس والبطاقات والألعاب شغالة.',
-      });
-      return false;
-    }
     if (parentalLimitReached) {
       setErrorBanner({
         message: 'انتهى وقت المساعدة الذكية لليوم وفق وضع الأهل! واصل مراجعتك في البطاقات والألعاب.',
       });
       return false;
     }
+    if (orchestrator.activeSource === 'none') {
+      setErrorBanner({
+        message: NO_ONLINE_RESPONDER_MESSAGE,
+        needsSettings: true,
+      });
+      return false;
+    }
     return true;
-  }, [online, parentalLimitReached]);
+  }, [orchestrator.activeSource, parentalLimitReached]);
 
   const runStreamTask = useCallback(
     async (
@@ -361,8 +363,9 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       streamAbortRef.current = ctrl;
 
       try {
-        const finalText = await streamFarahChat(
+        const res = await AIOrchestrator.streamChat(
           {
+            channelKey: `farah_stream:${chatKey}`,
             profile,
             shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
             subject,
@@ -379,19 +382,26 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
           }
         );
 
-        updateFarahMessage(chatKey, assistantMsgId, { content: finalText });
+        updateFarahMessage(chatKey, assistantMsgId, { content: res.text });
         addXp(4, subject?.id, 1);
         if (speakReply) {
-          speakTextWithFarah(finalText, assistantMsgId);
+          speakTextWithFarah(res.text, assistantMsgId);
         }
       } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'تعذر الاتصال بالمساعدة فرح حالياً.';
-        const diag = err instanceof AiProviderError ? err.diagnostic : undefined;
-        updateFarahMessage(chatKey, assistantMsgId, {
-          content: `عذراً، ${msg}`,
-        });
-        setErrorBanner({ message: msg, diagnostic: diag });
+        if (AIOrchestrator.isStaleOrCancelledError(err)) {
+          updateFarahMessage(chatKey, assistantMsgId, {
+            content: 'تم إيقاف هذا الرد أو استبداله بطلب أحدث.',
+          });
+        } else {
+          const msg =
+            err instanceof Error ? err.message : 'تعذر الاتصال بالمساعدة فرح حالياً.';
+          const diag = err instanceof AiProviderError ? err.diagnostic : undefined;
+          const needsSettings = AIOrchestrator.needsSettingsFromError(err);
+          updateFarahMessage(chatKey, assistantMsgId, {
+            content: `عذراً، ${msg}`,
+          });
+          setErrorBanner({ message: msg, diagnostic: diag, needsSettings });
+        }
       } finally {
         setStreaming(false);
         streamAbortRef.current = null;
@@ -423,7 +433,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
     setStreaming(true);
     try {
-      const q = await requestOralQuestion({
+      const { result: q } = await AIOrchestrator.requestOralQuestion({
         profile,
         shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
         subject,
@@ -444,10 +454,13 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       });
       speakTextWithFarah(q.question, msgId);
     } catch (err) {
-      setErrorBanner({
-        message: err instanceof Error ? err.message : 'تعذر تحضير سؤال شفهي الآن.',
-        diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
-      });
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setErrorBanner({
+          message: err instanceof Error ? err.message : 'تعذر تحضير سؤال شفهي الآن.',
+          diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
+          needsSettings: AIOrchestrator.needsSettingsFromError(err),
+        });
+      }
     } finally {
       setStreaming(false);
     }
@@ -492,7 +505,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
     });
 
     try {
-      const plan = await analyzeMistakesWithFarah({
+      const { result: plan } = await AIOrchestrator.analyzeMistakes({
         profile,
         shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
         subjectName: subject?.name,
@@ -510,10 +523,13 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       });
       speakTextWithFarah(`${plan.summary}. ${plan.encouragement}`, msgId);
     } catch (err) {
-      setErrorBanner({
-        message: err instanceof Error ? err.message : 'تعذر تحليل الأخطاء حالياً.',
-        diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
-      });
+      if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+        setErrorBanner({
+          message: err instanceof Error ? err.message : 'تعذر تحليل الأخطاء حالياً.',
+          diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
+          needsSettings: AIOrchestrator.needsSettingsFromError(err),
+        });
+      }
     } finally {
       setStreaming(false);
     }
@@ -549,12 +565,13 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
         appendFarahMessage(chatKey, userMsg);
         setStreaming(true);
         try {
-          const evalRes = await evaluateOralAnswer({
+          const { result: evalRes } = await AIOrchestrator.evaluateOralAnswer({
             profile,
             shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
             subject,
             lesson,
             question: activeOralQuestion?.question,
+            expectedKeyPoints: activeOralQuestion?.expectedKeyPoints,
             studentAnswer: text,
             mode,
           });
@@ -587,10 +604,13 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
             setActiveOralQuestion(null);
           }
         } catch (err) {
-          setErrorBanner({
-            message: err instanceof Error ? err.message : 'تعذر تقييم إجابتك حالياً.',
-            diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
-          });
+          if (!AIOrchestrator.isStaleOrCancelledError(err)) {
+            setErrorBanner({
+              message: err instanceof Error ? err.message : 'تعذر تقييم إجابتك حالياً.',
+              diagnostic: err instanceof AiProviderError ? err.diagnostic : undefined,
+              needsSettings: AIOrchestrator.needsSettingsFromError(err),
+            });
+          }
         } finally {
           setStreaming(false);
         }
@@ -616,6 +636,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       assistantPrefs.shareFirstNameWithAi,
       subject,
       activeOralQuestion?.question,
+      activeOralQuestion?.expectedKeyPoints,
       addXp,
       speakTextWithFarah,
       runStreamTask,
@@ -866,6 +887,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <LocalAiToggleControl variant="inline" showBadge hideBadgeOnXs />
+
                     <button
                       type="button"
                       onClick={() => setVoiceModeOpen(true)}
@@ -881,7 +904,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          speechQueue.stop();
+                          AIOrchestrator.stopAllSpeech();
                           clearFarahChat(chatKey);
                           setActiveOralQuestion(null);
                         }}
@@ -931,11 +954,22 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                   })}
                 </div>
 
-                {/* Offline / Parental / Error Banners */}
-                {!online && (
+                {/* Offline / No-Online-Responder / Parental / Error Banners */}
+                {orchestrator.activeSource === 'none' && (
+                  <div className="shrink-0 mx-3 mt-2">
+                    <OnlineUnavailableNotice
+                      onOpenSettings={() => {
+                        setVoiceModeOpen(false);
+                        setIsOpen(false);
+                      }}
+                    />
+                  </div>
+                )}
+
+                {!online && orchestrator.activeSource === 'local' && (
                   <div className="shrink-0 mx-3 mt-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 px-3 py-2 flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
                     <WifiOff className="w-4 h-4 shrink-0 text-amber-600" />
-                    <span>بدون إنترنت حالياً — تتوقف فرح الذكية مؤقتاً وتبقى الدروس والبطاقات والألعاب شغالة.</span>
+                    <span>بدون إنترنت — فرح ترد محلياً من محتوى الدرس والدروس والألعاب شغالة.</span>
                   </div>
                 )}
 
@@ -946,7 +980,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                   </div>
                 )}
 
-                {errorBanner && online && !parentalLimitReached && (
+                {errorBanner && orchestrator.activeSource !== 'none' && !parentalLimitReached && (
                   <div
                     className={`shrink-0 mx-3 mt-2 rounded-xl border px-3 py-2 space-y-1.5 text-xs font-bold ${
                       errorBanner.isInfo
@@ -971,6 +1005,22 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
+
+                    {errorBanner.needsSettings && (
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVoiceModeOpen(false);
+                            setIsOpen(false);
+                            AIOrchestrator.openSettingsForApiKey();
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-extrabold"
+                        >
+                          فتح إعدادات API
+                        </button>
+                      </div>
+                    )}
 
                     {errorBanner.diagnostic && (
                       <div
@@ -1104,7 +1154,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          disabled={!online || streaming || parentalLimitReached}
+                          disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                           onClick={() =>
                             void runStreamTask(
                               'اشرح لي هذه الفكرة بطريقة أبسط وبمثال من الحياة اليومية الجزائرية.',
@@ -1119,7 +1169,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={!online || streaming || parentalLimitReached || !lesson}
+                          disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none' || !lesson}
                           onClick={() => {
                             setMode('oral_quiz');
                             void handleAskOralQuestion();
@@ -1130,7 +1180,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={!online || streaming || parentalLimitReached}
+                          disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                           onClick={() =>
                             void runStreamTask(
                               'أنشئ لي ملخصاً سريعاً مع حيلة حفظ ذكية وبطاقتي مراجعة من هذا الدرس.',
@@ -1145,7 +1195,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={!online || streaming || parentalLimitReached}
+                          disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                           onClick={() => {
                             setMode('rapid_review');
                             void runStreamTask(
@@ -1328,7 +1378,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                     {mode === 'oral_quiz' && (
                       <button
                         type="button"
-                        disabled={!online || streaming || parentalLimitReached || !lesson}
+                        disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none' || !lesson}
                         onClick={() => void handleAskOralQuestion()}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 text-white text-xs font-extrabold disabled:opacity-45"
                       >
@@ -1347,7 +1397,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                     {mode === 'mistakes' && (
                       <button
                         type="button"
-                        disabled={!online || streaming || parentalLimitReached}
+                        disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                         onClick={() => void handleAnalyzeMistakes()}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-extrabold disabled:opacity-45"
                       >
@@ -1359,7 +1409,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                     {mode === 'rapid_review' && (
                       <button
                         type="button"
-                        disabled={!online || streaming || parentalLimitReached}
+                        disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                         onClick={() =>
                           void runStreamTask(
                             'اقرئي لي مراجعة صوتية مركزة وسريعة لأهم نقاط هذا الدرس قبل الامتحان (خلال دقيقتين).',
@@ -1379,7 +1429,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                       <>
                         <button
                           type="button"
-                          disabled={!online || streaming || parentalLimitReached}
+                          disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                           onClick={() =>
                             void runStreamTask('أنشئ لي ملخصاً مركزاً لهذا الدرس في نقاط واضحة.', 'artifacts', 'study_artifacts', true)
                           }
@@ -1389,7 +1439,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={!online || streaming || parentalLimitReached}
+                          disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                           onClick={() =>
                             void runStreamTask('ابتكري لي حيلة حفظ ذكية وممتعة لهذا الدرس.', 'artifacts', 'study_artifacts', true)
                           }
@@ -1399,7 +1449,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={!online || streaming || parentalLimitReached}
+                          disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none'}
                           onClick={() =>
                             void runStreamTask('أنشئي 3 بطاقات سؤال وجواب قصيرة للمراجعة من هذا الدرس.', 'artifacts', 'study_artifacts', false)
                           }
@@ -1434,7 +1484,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 >
                   <button
                     type="button"
-                    disabled={!assistantPrefs.micEnabled || !online || parentalLimitReached}
+                    disabled={!assistantPrefs.micEnabled || parentalLimitReached || orchestrator.activeSource === 'none'}
                     onClick={() => handleMicPress(mode === 'oral_quiz' || mode === 'feynman')}
                     aria-label={listening ? 'إيقاف الميكروفون' : 'تحدّث بالميكروفون'}
                     className={`relative w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 transition-all disabled:opacity-40 ${
@@ -1467,7 +1517,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
                   <button
                     type="submit"
-                    disabled={!inputText.trim() || streaming || !online || parentalLimitReached}
+                    disabled={!inputText.trim() || streaming || parentalLimitReached}
                     aria-label="إرسال"
                     className="w-12 h-12 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shrink-0 disabled:opacity-40 transition-colors"
                   >
@@ -1509,7 +1559,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <LocalAiToggleControl variant="dark" showBadge />
                 <button
                   type="button"
                   onClick={() => {
@@ -1519,13 +1570,13 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold min-h-[38px]"
                 >
                   <Minimize2 className="w-3.5 h-3.5" />
-                  <span>النافذة النصية</span>
+                  <span className="hidden xs:inline">النافذة النصية</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     speechInputService.stopListening();
-                    speechQueue.stop();
+                    AIOrchestrator.stopAllSpeech();
                     setVoiceModeOpen(false);
                     setIsOpen(false);
                   }}
@@ -1564,7 +1615,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 </div>
               </div>
 
-              <div className="text-center space-y-1">
+              <div className="text-center space-y-2 max-w-md w-full">
                 <p className="text-sm font-extrabold text-emerald-300">
                   {voiceState === 'listening'
                     ? transcribing
@@ -1578,9 +1629,18 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                           ? `اضغط الميكروفون وتحدّث يا ${safeFirstName}`
                           : 'اضغط الميكروفون وتحدّث'}
                 </p>
-                {!online && (
+                {orchestrator.activeSource === 'none' && (
+                  <OnlineUnavailableNotice
+                    darkSurface
+                    onOpenSettings={() => {
+                      setVoiceModeOpen(false);
+                      setIsOpen(false);
+                    }}
+                  />
+                )}
+                {!online && orchestrator.activeSource === 'local' && (
                   <p className="text-xs text-amber-300 font-bold">
-                    أنت بدون إنترنت — أعد الاتصال لمتابعة المحادثة الصوتية.
+                    أنت بدون إنترنت — فرح ترد محلياً من محتوى الدرس.
                   </p>
                 )}
                 {parentalLimitReached && (
@@ -1647,7 +1707,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
             <div className="flex items-center justify-center gap-5 pt-2">
               <button
                 type="button"
-                disabled={!online || streaming || parentalLimitReached || !lesson}
+                disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none' || !lesson}
                 onClick={() => {
                   setMode('oral_quiz');
                   void handleAskOralQuestion();
@@ -1659,7 +1719,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
               <button
                 type="button"
-                disabled={!assistantPrefs.micEnabled || !online || parentalLimitReached}
+                disabled={!assistantPrefs.micEnabled || parentalLimitReached || orchestrator.activeSource === 'none'}
                 onClick={() => handleMicPress(true)}
                 aria-label={listening ? 'إيقاف الاستماع' : 'ابدأ التحدث'}
                 className={`w-20 h-20 rounded-full flex items-center justify-center shadow-2xl transition-transform active:scale-95 disabled:opacity-40 ${

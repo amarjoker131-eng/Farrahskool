@@ -4,6 +4,7 @@ import {
   TextToSpeech,
   type SpeechSynthesisVoice as CapSpeechVoice,
 } from '@capacitor-community/text-to-speech';
+import { AIOrchestrator } from './AIOrchestrator';
 import { fetchFarahCloudTts } from './aiService';
 import { playGameSound } from './gameSound';
 import { getEncouragementPhrase, type PhraseCategory } from './phrases';
@@ -28,8 +29,10 @@ export interface SpeakOptions {
   pitch?: number;
   volume?: number;
   voiceURI?: string;
+  lang?: 'ar' | 'fr' | 'en';
   cloudTtsEnabled?: boolean;
   maxWaitMs?: number;
+  fromQueue?: boolean;
 }
 
 export interface UnifiedVoiceInfo {
@@ -426,6 +429,8 @@ export function cancel(): void {
   }
 }
 
+AIOrchestrator.registerAudioStopper(() => cancel());
+
 export function subscribeToSpeechBubble(listener: BubbleListener): () => void {
   bubbleListeners.add(listener);
   return () => {
@@ -510,6 +515,7 @@ async function speakNative(
     pitch: number;
     volume: number;
     voiceURI?: string;
+    lang?: 'ar' | 'fr' | 'en';
     maxWaitMs: number;
   },
   myToken: number
@@ -520,17 +526,21 @@ async function speakNative(
     } catch {
       // Ignore stop error if nothing was playing or engine still initializing
     }
-    if (myToken !== speechToken) return true;
+    if (myToken !== speechToken || !AIOrchestrator.canUseLocalVoice()) return false;
 
-    const { supportedLang } = await resolveNativeArabicSupport();
-    if (myToken !== speechToken) return true;
+    const targetLang = options.lang ?? 'ar';
+    let langToUse = targetLang === 'fr' ? 'fr-FR' : targetLang === 'en' ? 'en-US' : 'ar-SA';
+    if (targetLang === 'ar') {
+      const { supportedLang } = await resolveNativeArabicSupport();
+      if (myToken !== speechToken || !AIOrchestrator.canUseLocalVoice()) return false;
 
-    if (nativeMissingArabic && !supportedLang) {
-      notifyMissingArabicVoice(true);
-      return false;
+      if (nativeMissingArabic && !supportedLang) {
+        notifyMissingArabicVoice(true);
+        return false;
+      }
+      langToUse = supportedLang || 'ar-SA';
     }
 
-    const langToUse = supportedLang || 'ar-SA';
     let voiceIndex = -1;
     if (options.voiceURI && cachedNativeAllVoices.length > 0) {
       // Plugin orders getSupportedVoices() alphabetically by native voiceURI/name
@@ -572,7 +582,7 @@ async function speakNative(
               }
               return;
             }
-            if (msg.toLowerCase().includes('not supported') || !supportedLang) {
+            if (targetLang === 'ar' && (msg.toLowerCase().includes('not supported') || !langToUse)) {
               nativeMissingArabic = true;
               notifyMissingArabicVoice(true);
             }
@@ -602,39 +612,57 @@ export async function speak(text: string, options: SpeakOptions = {}): Promise<b
     pitch = 1.0,
     volume = 1.0,
     voiceURI,
+    lang = 'ar',
     cloudTtsEnabled = false,
     maxWaitMs = 1500,
+    fromQueue = false,
   } = options;
 
-  cancel();
+  if (fromQueue) {
+    cancel();
+  } else {
+    AIOrchestrator.stopAllSpeech();
+  }
   const myToken = speechToken;
 
-  if (cloudTtsEnabled) {
+  if (cloudTtsEnabled && AIOrchestrator.canUseCloudVoice()) {
     const playedCloud = await tryPlayCloudTts(trimmed, volume, rate, myToken, maxWaitMs);
     if (playedCloud || myToken !== speechToken) {
       return playedCloud;
     }
   }
 
+  // Enforce Single Responder: never start device local TTS if local is disabled or an online AI request is in flight
+  if (!AIOrchestrator.canUseLocalVoice()) {
+    return false;
+  }
+
   if (isNativePlatform()) {
-    return speakNative(trimmed, { rate, pitch, volume, voiceURI, maxWaitMs }, myToken);
+    return speakNative(trimmed, { rate, pitch, volume, voiceURI, lang, maxWaitMs }, myToken);
   }
 
   if (!isSupported()) return false;
 
   await waitForVoices(700);
-  if (myToken !== speechToken) return false;
-
-  const arabicVoice = pickBestArabicVoice(voiceURI);
-  if (webVoicesLoaded && cachedWebVoices.length > 0 && !arabicVoice) {
-    notifyMissingArabicVoice(true);
-    return false;
-  }
+  if (myToken !== speechToken || !AIOrchestrator.canUseLocalVoice()) return false;
 
   const nativeVoices = window.speechSynthesis.getVoices();
-  const matchedNativeWebVoice = arabicVoice
-    ? nativeVoices.find((v) => v.voiceURI === arabicVoice.voiceURI) ?? null
-    : null;
+  let matchedNativeWebVoice: SpeechSynthesisVoice | null = null;
+
+  if (lang === 'ar') {
+    const arabicVoice = pickBestArabicVoice(voiceURI);
+    if (webVoicesLoaded && cachedWebVoices.length > 0 && !arabicVoice) {
+      notifyMissingArabicVoice(true);
+      return false;
+    }
+    matchedNativeWebVoice = arabicVoice
+      ? nativeVoices.find((v) => v.voiceURI === arabicVoice.voiceURI) ?? null
+      : null;
+  } else {
+    const prefix = lang === 'fr' ? 'fr' : 'en';
+    matchedNativeWebVoice =
+      nativeVoices.find((v) => v.lang.toLowerCase().startsWith(prefix)) ?? null;
+  }
 
   return new Promise<boolean>((resolve) => {
     let settled = false;
@@ -649,7 +677,9 @@ export async function speak(text: string, options: SpeakOptions = {}): Promise<b
 
     try {
       const utterance = new SpeechSynthesisUtterance(trimmed);
-      utterance.lang = matchedNativeWebVoice?.lang || 'ar-DZ';
+      utterance.lang =
+        matchedNativeWebVoice?.lang ||
+        (lang === 'fr' ? 'fr-FR' : lang === 'en' ? 'en-US' : 'ar-DZ');
       if (matchedNativeWebVoice) {
         utterance.voice = matchedNativeWebVoice;
       }
@@ -715,6 +745,11 @@ export async function encourageStudent({
   maxWaitMs = 1500,
   fallbackSound = false,
 }: EncourageStudentParams): Promise<{ spoken: boolean; phrase: string | null }> {
+  // Single Responder guard: when local AI is stopped or an online request is pending, never trigger local encouragement
+  if (!AIOrchestrator.canUseLocalEncouragement()) {
+    return { spoken: false, phrase: null };
+  }
+
   if (!prefs.enabled || prefs.appMuted || gameMuted) {
     return { spoken: false, phrase: null };
   }
@@ -771,7 +806,7 @@ export async function encourageStudent({
     maxWaitMs,
   });
 
-  if (!didSpeak) {
+  if (!didSpeak && AIOrchestrator.canUseLocalEncouragement()) {
     // Always provide a gentle local MP3 sound effect (ding / star / victory) when Arabic TTS isn't available
     const effect =
       resolvedCategory === 'wrong'

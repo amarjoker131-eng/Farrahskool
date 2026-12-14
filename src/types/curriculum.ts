@@ -112,6 +112,32 @@ export interface MapExerciseData {
   regions: MapExerciseRegion[];
 }
 
+export type LessonSourceType = 'book' | 'updated' | 'ai';
+
+export interface UnifiedQuestionItem extends QuizQuestion {
+  questionId: string;
+  lessonId: string;
+  difficulty: GameDifficulty;
+  sourcePage?: string;
+  cardHint?: number;
+}
+
+export interface LessonGameData {
+  timelineEvents?: TimelineEntry[];
+  matchingPairs?: Array<{ left: string; right: string; label?: string }>;
+  mapRegions?: MapExerciseRegion[];
+  fillSentences?: Array<{ sentence: string; answer: string; explanation?: string }>;
+  tfStatements?: Array<{ statement: string; isTrue: boolean; explanation?: string }>;
+}
+
+export interface LessonVersionEntry {
+  version: number;
+  source: LessonSourceType;
+  updatedAt: number;
+  summaryNote?: string;
+  lessonSnapshot: Omit<CurriculumLesson, 'versions'>;
+}
+
 export interface CurriculumLesson {
   id: string;
   title: string;
@@ -119,6 +145,15 @@ export interface CurriculumLesson {
   estimatedMinutes: number;
   isAiGenerated?: boolean;
   hasFullContent?: boolean;
+  source?: LessonSourceType;
+  version?: number;
+  updatedAt?: number;
+  approved?: boolean;
+  needsReview?: boolean;
+  level?: EducationLevel;
+  grade?: number;
+  stream?: HighSchoolStream;
+  subjectId?: string;
   unitTitle?: string;
   domainCompetency?: string;
   sourcePage?: string;
@@ -141,6 +176,9 @@ export interface CurriculumLesson {
   flashcards: FlashcardItem[];
   mnemonics: MnemonicItem[];
   quiz: QuizQuestion[];
+  questionBank?: UnifiedQuestionItem[];
+  gameData?: LessonGameData;
+  versions?: LessonVersionEntry[];
   exercises: ExerciseItem[];
   documentAnalysis?: DocumentAnalysisExercise;
   mapExercise?: MapExerciseData | null;
@@ -221,6 +259,21 @@ export interface MistakeRecord {
   question: QuizQuestion;
   wrongCount: number;
   lastWrongAt: number;
+  sourcePage?: string;
+  cardHint?: number;
+}
+
+export interface LessonQuizStat {
+  answered: number;
+  correct: number;
+  lastAnsweredAt: number;
+}
+
+export interface LessonGameStat {
+  rounds: number;
+  totalAccuracy: number;
+  bestScore: number;
+  lastPlayedAt: number;
 }
 
 export type MemoryGameType =
@@ -275,6 +328,8 @@ export interface StudentProgress {
   gameHighScores?: Partial<Record<MemoryGameType, number>>;
   gamesCompleted?: number;
   lessonCardProgress?: Record<string, LessonCardProgress>;
+  lessonQuizStats?: Record<string, LessonQuizStat>;
+  lessonGameStats?: Record<string, LessonGameStat>;
   lastOpenedLesson?: {
     subjectId: string;
     lessonId: string;
@@ -355,4 +410,6 @@ export interface AiProviderConfig {
   customBaseUrl: string;
   persistKeyOnDevice: boolean;
 }
+
+export type AiResponderMode = 'auto' | 'online_only' | 'local_only';
 
