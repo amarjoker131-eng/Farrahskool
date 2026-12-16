@@ -267,18 +267,33 @@ async function getOrCreateDeviceCryptoKey(): Promise<CryptoKey | null> {
   }
 }
 
+let vaultHydrationAttempted = false;
+let vaultDecryptFailed = false;
+
 export async function hydrateUserApiKey(): Promise<string> {
-  if (inMemoryApiKey) return inMemoryApiKey;
+  if (inMemoryApiKey) {
+    vaultHydrationAttempted = true;
+    vaultDecryptFailed = false;
+    return inMemoryApiKey;
+  }
   if (hydratedPromise) return hydratedPromise;
 
   hydratedPromise = (async () => {
     try {
       const raw = localStorage.getItem(ENC_KEY_STORAGE);
-      if (!raw) return '';
+      if (!raw) {
+        vaultHydrationAttempted = true;
+        vaultDecryptFailed = false;
+        return '';
+      }
       const parsed = JSON.parse(raw) as { v?: number; iv?: string; ct?: string };
       if (parsed.v === 1 && parsed.iv && parsed.ct) {
         const aesKey = await getOrCreateDeviceCryptoKey();
-        if (!aesKey) return '';
+        if (!aesKey) {
+          vaultHydrationAttempted = true;
+          vaultDecryptFailed = true;
+          return '';
+        }
         const iv = base64ToBytes(parsed.iv);
         const ct = base64ToBytes(parsed.ct);
         const plainBuf = await crypto.subtle.decrypt(
@@ -288,11 +303,17 @@ export async function hydrateUserApiKey(): Promise<string> {
         );
         const decoded = new TextDecoder().decode(plainBuf).trim();
         inMemoryApiKey = decoded;
+        vaultHydrationAttempted = true;
+        vaultDecryptFailed = !decoded;
         notifyVaultListeners();
         return decoded;
       }
+      vaultHydrationAttempted = true;
+      vaultDecryptFailed = true;
       return '';
     } catch {
+      vaultHydrationAttempted = true;
+      vaultDecryptFailed = true;
       return '';
     } finally {
       hydratedPromise = null;
@@ -308,6 +329,7 @@ export function getActiveApiKeySync(): string {
 
 export function hasStoredOrMemoryApiKey(): boolean {
   if (inMemoryApiKey.trim()) return true;
+  if (vaultHydrationAttempted && vaultDecryptFailed) return false;
   try {
     return Boolean(localStorage.getItem(ENC_KEY_STORAGE));
   } catch {

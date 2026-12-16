@@ -5,6 +5,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   Headphones,
@@ -20,12 +21,14 @@ import {
   Play,
   RotateCcw,
   Send,
+  Settings,
   ShieldAlert,
   SkipForward,
   Sparkles,
   Square,
   Trash2,
   Volume2,
+  VolumeX,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -41,8 +44,9 @@ import {
   getSafeAiFirstName,
   type OralQuestionResult,
 } from '../services/aiService';
-import { speechInputService } from '../services/speechInputService';
+import { speechInputService, type SpeechMicState } from '../services/speechInputService';
 import { speechQueue, type SpeechQueueState } from '../services/speechQueue';
+import { voiceService } from '../services/voiceService';
 import { LocalAiToggleControl, OnlineUnavailableNotice } from './LocalAiControls';
 import {
   useAppStore,
@@ -92,6 +96,12 @@ function createMsgId(): string {
   return `fm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function formatMicTimer(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export const FarahAssistant: React.FC<FarahAssistantProps> = ({
   profile,
   subject,
@@ -117,20 +127,27 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
   const [mode, setMode] = useState<FarahActionMode>('chat');
   const [inputText, setInputText] = useState('');
   const [streaming, setStreaming] = useState(false);
-  const [listening, setListening] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
+  const [micState, setMicState] = useState<SpeechMicState>('idle');
+  const listening = micState === 'listening';
+  const transcribing = micState === 'processing';
+  const [micSeconds, setMicSeconds] = useState(0);
   const [interimText, setInterimText] = useState('');
+  const [expandedReasonIds, setExpandedReasonIds] = useState<Record<string, boolean>>({});
   const [errorBanner, setErrorBanner] = useState<{
     message: string;
     diagnostic?: string;
     isInfo?: boolean;
     needsSettings?: boolean;
+    permissionDenied?: boolean;
   } | null>(null);
   const [copiedDiag, setCopiedDiag] = useState(false);
   const orchestrator = useAiOrchestrator();
   const online = orchestrator.online;
   const [showMicConsent, setShowMicConsent] = useState(false);
   const [pendingMicVoiceMode, setPendingMicVoiceMode] = useState(false);
+  const prefixBeforeSpeechRef = useRef('');
+  const micCancelledRef = useRef(false);
+  const autoSpeakReplies = assistantPrefs.autoSpeakReplies ?? true;
 
   // Floating FAB suppression, CTA avoidance & draggable coordinates
   const [suppressFabCount, setSuppressFabCount] = useState(0);
@@ -270,20 +287,68 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, [messages.length, streaming, mode]);
 
-  // Stop speech & mic cleanly when assistant disabled or closed completely
+  // Live timer while microphone is listening
+  useEffect(() => {
+    if (micState !== 'listening') {
+      setMicSeconds(0);
+      return;
+    }
+    setMicSeconds(0);
+    const id = window.setInterval(() => {
+      setMicSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [micState]);
+
+  // Stop speech & mic cleanly when assistant disabled, closed, navigated, backgrounded, or unmounted
   useEffect(() => {
     if (!assistantPrefs.enabled) {
       setIsOpen(false);
       setVoiceModeOpen(false);
-      speechInputService.stopListening();
+      micCancelledRef.current = true;
+      speechInputService.cancelListening();
       speechQueue.stop();
     }
   }, [assistantPrefs.enabled]);
 
+  useEffect(() => {
+    if (!isOpen && !voiceModeOpen) {
+      micCancelledRef.current = true;
+      speechInputService.cancelListening();
+      setMicState('idle');
+      setInterimText('');
+    }
+  }, [isOpen, voiceModeOpen]);
+
+  useEffect(() => {
+    const stopAllHardware = () => {
+      micCancelledRef.current = true;
+      speechInputService.cancelListening();
+      speechQueue.stop();
+      setMicState('idle');
+      setInterimText('');
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stopAllHardware();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', stopAllHardware);
+    window.addEventListener('farah-app:navigated', stopAllHardware);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', stopAllHardware);
+      window.removeEventListener('farah-app:navigated', stopAllHardware);
+      stopAllHardware();
+    };
+  }, []);
+
   const speakTextWithFarah = useCallback(
-    (text: string, messageId?: string) => {
+    (text: string, messageId?: string, opts?: { force?: boolean }) => {
+      voiceService.unlockSpeechOnGesture();
       if (!text.trim() || voicePrefs.appMuted || voicePrefs.volume <= 0) return;
-      if (orchestrator.activeSource === 'none') return;
+      if (!opts?.force && !autoSpeakReplies) return;
       void speechQueue.speakLongText(text, {
         messageId,
         voiceSource:
@@ -295,7 +360,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       });
     },
     [
-      orchestrator.activeSource,
+      autoSpeakReplies,
       orchestrator.aiMode,
       assistantPrefs.voiceSource,
       assistantPrefs.speechRate,
@@ -304,6 +369,15 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
       voicePrefs.voiceURI,
     ]
   );
+
+  const toggleAutoSpeakReplies = useCallback(() => {
+    voiceService.unlockSpeechOnGesture();
+    const next = !autoSpeakReplies;
+    updateAssistantPrefs({ autoSpeakReplies: next });
+    if (!next) {
+      speechQueue.stop();
+    }
+  }, [autoSpeakReplies, updateAssistantPrefs]);
 
   const guardCanCallAi = useCallback((): boolean => {
     setErrorBanner(null);
@@ -382,7 +456,13 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
           }
         );
 
-        updateFarahMessage(chatKey, assistantMsgId, { content: res.text });
+        updateFarahMessage(chatKey, assistantMsgId, {
+          content: res.text,
+          source: res.source === 'online' ? 'online' : 'local',
+          modelUsed: res.modelUsed,
+          localReasonCode: res.localReasonCode,
+          localReason: res.localReason,
+        });
         addXp(4, subject?.id, 1);
         if (speakReply) {
           speakTextWithFarah(res.text, assistantMsgId);
@@ -433,13 +513,14 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
     setStreaming(true);
     try {
-      const { result: q } = await AIOrchestrator.requestOralQuestion({
+      const res = await AIOrchestrator.requestOralQuestion({
         profile,
         shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
         subject,
         lesson,
         askedQuestions,
       });
+      const q = res.result;
       setActiveOralQuestion(q);
       setAskedQuestions((prev) => [...prev.slice(-6), q.question]);
 
@@ -451,6 +532,10 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
         content: displayText,
         mode: 'oral_quiz',
         createdAt: Date.now(),
+        source: res.source === 'online' ? 'online' : 'local',
+        modelUsed: res.modelUsed,
+        localReasonCode: res.localReasonCode,
+        localReason: res.localReason,
       });
       speakTextWithFarah(q.question, msgId);
     } catch (err) {
@@ -490,6 +575,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
         content: emptyMsg,
         mode: 'mistakes',
         createdAt: Date.now(),
+        source: 'local',
+        localReason: 'لا توجد أخطاء مسجلة للتحليل',
       });
       speakTextWithFarah(emptyMsg, msgId);
       return;
@@ -505,13 +592,14 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
     });
 
     try {
-      const { result: plan } = await AIOrchestrator.analyzeMistakes({
+      const res = await AIOrchestrator.analyzeMistakes({
         profile,
         shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
         subjectName: subject?.name,
         lessonTitle: lesson?.title,
         mistakes,
       });
+      const plan = res.result;
       const msgId = createMsgId();
       appendFarahMessage(chatKey, {
         id: msgId,
@@ -520,6 +608,10 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
         mode: 'mistakes',
         createdAt: Date.now() + 1,
         mistakePlan: plan,
+        source: res.source === 'online' ? 'online' : 'local',
+        modelUsed: res.modelUsed,
+        localReasonCode: res.localReasonCode,
+        localReason: res.localReason,
       });
       speakTextWithFarah(`${plan.summary}. ${plan.encouragement}`, msgId);
     } catch (err) {
@@ -551,6 +643,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
     async (rawText: string) => {
       const text = rawText.trim();
       if (!text || streaming) return;
+      voiceService.unlockSpeechOnGesture();
       setInputText('');
 
       if ((mode === 'oral_quiz' || mode === 'feynman') && lesson) {
@@ -565,7 +658,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
         appendFarahMessage(chatKey, userMsg);
         setStreaming(true);
         try {
-          const { result: evalRes } = await AIOrchestrator.evaluateOralAnswer({
+          const res = await AIOrchestrator.evaluateOralAnswer({
             profile,
             shareFirstNameWithAi: assistantPrefs.shareFirstNameWithAi,
             subject,
@@ -575,6 +668,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
             studentAnswer: text,
             mode,
           });
+          const evalRes = res.result;
 
           const msgId = createMsgId();
           appendFarahMessage(chatKey, {
@@ -584,6 +678,10 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
             mode,
             createdAt: Date.now() + 1,
             oralEval: evalRes,
+            source: res.source === 'online' ? 'online' : 'local',
+            modelUsed: res.modelUsed,
+            localReasonCode: res.localReasonCode,
+            localReason: res.localReason,
           });
           if (evalRes.score >= 6) {
             addXp(8, subject?.id, 1);
@@ -676,62 +774,99 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
     return () => window.removeEventListener('farah-assistant:open', onOpenEvent);
   }, [assistantPrefs.enabled, handleAnalyzeMistakes, runStreamTask]);
 
+  const handleCancelMic = useCallback(() => {
+    micCancelledRef.current = true;
+    speechInputService.cancelListening();
+    setMicState('idle');
+    setInterimText('');
+    setInputText(prefixBeforeSpeechRef.current);
+  }, []);
+
   const actuallyStartMic = useCallback(
     (autoSubmitVoice: boolean) => {
       if (!assistantPrefs.micEnabled) {
         setErrorBanner({ message: 'تم إيقاف الميكروفون من إعدادات الحساب؛ يمكنك الكتابة مباشرة.' });
         return;
       }
-      if (listening) {
+      if (micState === 'listening') {
         speechInputService.stopListening();
         return;
       }
+      if (micState === 'processing') {
+        return;
+      }
+
+      voiceService.unlockSpeechOnGesture();
+      speechInputService.stopAllFarahSpeechBeforeMic();
+      micCancelledRef.current = false;
+      prefixBeforeSpeechRef.current = inputText.trim();
       setErrorBanner(null);
       setInterimText('');
-      setListening(true);
+      setMicSeconds(0);
+      setMicState('listening');
 
       void speechInputService.startListening({
         language: subject?.language ?? 'ar',
-        silenceTimeoutMs: 7500,
-        onInterim: (partial) => {
-          setInterimText(partial);
+        silenceTimeoutMs: 3000,
+        maxDurationMs: 60000,
+        onStateChange: (nextState) => {
+          setMicState(nextState);
         },
-        onTranscribing: (busy) => {
-          setTranscribing(busy);
+        onInterim: (partial) => {
+          if (micCancelledRef.current) return;
+          setInterimText(partial);
+          const prefix = prefixBeforeSpeechRef.current;
+          setInputText(prefix ? `${prefix} ${partial}` : partial);
         },
         onFinal: (finalText) => {
+          if (micCancelledRef.current) return;
           setInterimText('');
-          if (autoSubmitVoice) {
-            void handleSubmitStudentInput(finalText);
+          const prefix = prefixBeforeSpeechRef.current;
+          const combined = prefix ? `${prefix} ${finalText}`.trim() : finalText.trim();
+          if (!combined) return;
+          if (autoSubmitVoice || voiceModeOpen) {
+            void handleSubmitStudentInput(combined);
           } else {
-            setInputText((prev) => (prev ? `${prev} ${finalText}` : finalText));
+            // عند الإيقاف من زر الميكروفون في الشات: أرسل النص مباشرة إذا التقطناه
+            void handleSubmitStudentInput(combined);
           }
         },
         onError: (msg, permDenied) => {
-          setErrorBanner({ message: msg });
+          if (micCancelledRef.current) return;
+          setErrorBanner({ message: msg, permissionDenied: permDenied });
           if (permDenied) {
             setInterimText('');
           }
         },
         onEnd: () => {
-          setListening(false);
-          setTranscribing(false);
+          setMicState('idle');
+          setInterimText('');
         },
       });
     },
-    [assistantPrefs.micEnabled, listening, subject?.language, handleSubmitStudentInput]
+    [
+      assistantPrefs.micEnabled,
+      micState,
+      inputText,
+      subject?.language,
+      voiceModeOpen,
+      handleSubmitStudentInput,
+    ]
   );
 
   const handleMicPress = (autoSubmitVoice: boolean) => {
+    voiceService.unlockSpeechOnGesture();
     if (!assistantPrefs.micEnabled) {
       setErrorBanner({ message: 'الميكروفون مغلق في الإعدادات. فعّله من إعدادات الحساب أو اكتب سؤالك.' });
       return;
     }
-    if (listening) {
+    if (micState === 'listening') {
       speechInputService.stopListening();
       return;
     }
-    // Always silence Farah immediately before mic starts
+    if (micState === 'processing') {
+      return;
+    }
     speechInputService.stopAllFarahSpeechBeforeMic();
 
     if (!speechInputService.hasMicConsentAccepted()) {
@@ -846,7 +981,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
             dir="rtl"
             className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[2px] flex items-end justify-center p-0 sm:p-4"
             onClick={() => {
-              speechInputService.stopListening();
+              handleCancelMic();
+              speechQueue.stop();
               setIsOpen(false);
             }}
           >
@@ -891,7 +1027,28 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => setVoiceModeOpen(true)}
+                      onClick={toggleAutoSpeakReplies}
+                      aria-label={autoSpeakReplies ? 'إيقاف القراءة التلقائية للردود' : 'تفعيل القراءة التلقائية للردود'}
+                      title={autoSpeakReplies ? 'السماعة مفعّلة (تقرأ الردود تلقائياً)' : 'السماعة صامتة (اضغط لتشغيل الصوت التلقائي)'}
+                      className={`w-8 h-8 rounded-xl border flex items-center justify-center transition-colors ${
+                        autoSpeakReplies && !voicePrefs.appMuted
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
+                      }`}
+                    >
+                      {autoSpeakReplies && !voicePrefs.appMuted ? (
+                        <Volume2 className="w-4 h-4" />
+                      ) : (
+                        <VolumeX className="w-4 h-4" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        voiceService.unlockSpeechOnGesture();
+                        setVoiceModeOpen(true);
+                      }}
                       title="وضع المحادثة الصوتية بملء الشاشة"
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold min-h-[34px]"
                     >
@@ -919,7 +1076,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        speechInputService.stopListening();
+                        handleCancelMic();
+                        speechQueue.stop();
                         setIsOpen(false);
                       }}
                       aria-label="إغلاق نافذة فرح"
@@ -1006,19 +1164,43 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                       </button>
                     </div>
 
-                    {errorBanner.needsSettings && (
-                      <div className="flex items-center gap-2 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setVoiceModeOpen(false);
-                            setIsOpen(false);
-                            AIOrchestrator.openSettingsForApiKey();
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-extrabold"
-                        >
-                          فتح إعدادات API
-                        </button>
+                    {(errorBanner.needsSettings || errorBanner.permissionDenied) && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {errorBanner.needsSettings && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVoiceModeOpen(false);
+                              setIsOpen(false);
+                              AIOrchestrator.openSettingsForApiKey();
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-extrabold"
+                          >
+                            فتح إعدادات API
+                          </button>
+                        )}
+                        {errorBanner.permissionDenied && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ok = await speechInputService.requestMicPermissionAgain();
+                              if (ok) {
+                                setErrorBanner(null);
+                                actuallyStartMic(false);
+                              } else {
+                                setErrorBanner({
+                                  message:
+                                    'افتح إعدادات الهاتف ← التطبيقات ← تعلّم مع فرح ← الأذونات ← فعّل الميكروفون.',
+                                  permissionDenied: true,
+                                });
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-extrabold"
+                          >
+                            <Settings className="w-3 h-3" />
+                            <span>طلب إذن الميكروفون</span>
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -1049,16 +1231,37 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                   </div>
                 )}
 
-                {/* Speech Queue Playback Bar */}
+                {/* Missing Arabic TTS Notice */}
+                {queueState.missingArabicVoice && (
+                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-amber-50 dark:bg-amber-950/45 border border-amber-300 dark:border-amber-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-amber-900 dark:text-amber-100">
+                    <span>لتسمع النطق العربي، ثبّت حزمة اللغة العربية في محرك تحويل النص إلى كلام على جهازك.</span>
+                    {voiceService.isNativePlatform() && (
+                      <button
+                        type="button"
+                        onClick={() => void voiceService.openDeviceTtsSettings()}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-extrabold shrink-0"
+                      >
+                        إعدادات النطق
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Speech Queue Playback Bar ("يتكلم الآن" + ■ إيقاف النطق) */}
                 {queueState.status !== 'idle' && (
-                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-800 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                  <div className="shrink-0 mx-3 mt-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-ping shrink-0" />
                       <Volume2 className="w-4 h-4 text-emerald-600 shrink-0" />
                       <span className="font-extrabold text-emerald-900 dark:text-emerald-100 truncate tabular-nums">
-                        جملة {queueState.currentIndex + 1}/{queueState.sentences.length}
+                        {queueState.status === 'playing' ? 'يتكلم الآن' : 'متوقف مؤقتاً'} ({queueState.currentIndex + 1}/{queueState.sentences.length})
                       </span>
-                      <span className="hidden sm:inline text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 text-emerald-700 dark:text-emerald-300">
-                        {queueState.usingCloudTts ? 'صوت فرح الذكي' : 'صوت الجهاز'}
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/85 dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 shrink-0">
+                        {queueState.fellBackToDevice
+                          ? 'تم استعمال صوت الجهاز'
+                          : queueState.usingCloudTts
+                            ? 'صوت فرح الذكي'
+                            : 'صوت الجهاز'}
                       </span>
                     </div>
 
@@ -1116,10 +1319,11 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                       <button
                         type="button"
                         onClick={() => speechQueue.stop()}
-                        aria-label="إيقاف القراءة"
-                        className="w-7 h-7 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 flex items-center justify-center"
+                        aria-label="إيقاف النطق"
+                        className="inline-flex items-center gap-1 px-2 h-7 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold"
                       >
-                        <Square className="w-3 h-3 fill-current" />
+                        <Square className="w-2.5 h-2.5 fill-current" />
+                        <span>إيقاف النطق</span>
                       </button>
                     </div>
                   </div>
@@ -1340,30 +1544,73 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                             </div>
                           )}
 
-                          {/* Play/Stop Audio Button on Assistant Message */}
+                          {/* Source Badge + Expandable Fallback Reason + Speaking Indicator on Assistant Message */}
                           {!isUser && m.content && (
-                            <div className="flex items-center justify-end gap-2 pt-0.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  isSpeakingThis
-                                    ? speechQueue.stop()
-                                    : speakTextWithFarah(m.content, m.id)
-                                }
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
-                              >
-                                {isSpeakingThis ? (
-                                  <>
-                                    <Square className="w-2.5 h-2.5 fill-current" />
-                                    <span>إيقاف</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Volume2 className="w-3 h-3" />
-                                    <span>استمع</span>
-                                  </>
-                                )}
-                              </button>
+                            <div className="pt-1 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                {/* Source Badge: Online (model) vs Local (clickable reason) */}
+                                <div className="flex items-center gap-1.5">
+                                  {m.source === 'online' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 text-[10px] font-extrabold text-sky-800 dark:text-sky-200">
+                                      🌐 متصل{m.modelUsed ? ` (${m.modelUsed})` : ''}
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedReasonIds((prev) => ({
+                                          ...prev,
+                                          [m.id]: !prev[m.id],
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-[10px] font-extrabold text-amber-800 dark:text-amber-200"
+                                      title="اضغط لمعرفة سبب استخدام الوضع المحلي"
+                                    >
+                                      <span>📱 محلي</span>
+                                      <ChevronDown
+                                        className={`w-3 h-3 transition-transform ${
+                                          expandedReasonIds[m.id] ? 'rotate-180' : ''
+                                        }`}
+                                      />
+                                    </button>
+                                  )}
+                                </div>
+
+                                {/* Listen / Speaking Now Stop Button */}
+                                <div className="flex items-center gap-1.5">
+                                  {isSpeakingThis ? (
+                                    <>
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300">
+                                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+                                        يتكلم الآن
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => speechQueue.stop()}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[11px] font-extrabold"
+                                      >
+                                        <Square className="w-2.5 h-2.5 fill-current" />
+                                        <span>إيقاف النطق</span>
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => speakTextWithFarah(m.content, m.id, { force: true })}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+                                    >
+                                      <Volume2 className="w-3 h-3" />
+                                      <span>استمع</span>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {m.source !== 'online' && expandedReasonIds[m.id] && (
+                                <p className="text-[10px] font-bold text-amber-800 dark:text-amber-200 bg-amber-50/75 dark:bg-amber-950/35 rounded-lg px-2 py-1 border border-amber-200/70 dark:border-amber-800/60">
+                                  السبب: {m.localReason || 'لا يوجد مفتاح API مفعّل أو تم اختيار الوضع المحلي'}
+                                </p>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1462,15 +1709,39 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                   </div>
                 )}
 
-                {/* Live Interim Speech Pill */}
-                {(listening || transcribing || interimText) && (
-                  <div className="shrink-0 mx-3 mb-1 px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 text-xs font-bold text-sky-900 dark:text-sky-100 flex items-center gap-2">
-                    <Mic className="w-3.5 h-3.5 text-rose-500 animate-pulse shrink-0" />
-                    <span className="truncate">
-                      {transcribing
-                        ? 'جارٍ تحويل كلامك إلى نص...'
-                        : interimText || 'أستمع إليك الآن، تحدّث بوضوح...'}
-                    </span>
+                {/* Live Listening Wave + Timer + Cancel Control */}
+                {(listening || transcribing) && (
+                  <div className="shrink-0 mx-3 mb-1.5 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-900 dark:text-rose-100 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {listening ? (
+                        <span className="flex items-end gap-0.5 h-4 shrink-0" aria-hidden="true">
+                          <span className="w-1 h-2 bg-rose-500 rounded-full animate-pulse" />
+                          <span className="w-1 h-4 bg-rose-600 rounded-full animate-pulse" />
+                          <span className="w-1 h-2.5 bg-rose-500 rounded-full animate-pulse" />
+                          <span className="w-1 h-3.5 bg-rose-600 rounded-full animate-pulse" />
+                        </span>
+                      ) : (
+                        <Loader2 className="w-3.5 h-3.5 text-amber-600 animate-spin shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {transcribing ? 'جارٍ معالجة كلامك...' : 'أستمع إليك الآن'}
+                      </span>
+                      {listening && (
+                        <span className="px-1.5 py-0.5 rounded bg-white/85 dark:bg-slate-900/80 text-rose-700 dark:text-rose-200 font-extrabold tabular-nums text-[11px] shrink-0">
+                          {formatMicTimer(micSeconds)}
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleCancelMic}
+                      aria-label="إلغاء التسجيل الصوتي"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-700 text-rose-700 dark:text-rose-200 text-[11px] font-extrabold shrink-0 hover:bg-rose-100 dark:hover:bg-rose-950"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>إلغاء</span>
+                    </button>
                   </div>
                 )}
 
@@ -1478,25 +1749,36 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
+                    if (listening) {
+                      speechInputService.stopListening();
+                      return;
+                    }
                     void handleSubmitStudentInput(inputText);
                   }}
                   className="shrink-0 p-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-2"
                 >
                   <button
                     type="button"
-                    disabled={!assistantPrefs.micEnabled || parentalLimitReached || orchestrator.activeSource === 'none'}
+                    disabled={!assistantPrefs.micEnabled || parentalLimitReached || orchestrator.activeSource === 'none' || transcribing}
                     onClick={() => handleMicPress(mode === 'oral_quiz' || mode === 'feynman')}
-                    aria-label={listening ? 'إيقاف الميكروفون' : 'تحدّث بالميكروفون'}
+                    aria-label={listening ? 'إيقاف وإرسال الصوت' : 'تحدّث بالميكروفون'}
+                    title={listening ? 'اضغط للإيقاف وإرسال ما قلته' : 'تحدّث بالميكروفون'}
                     className={`relative w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 transition-all disabled:opacity-40 ${
                       listening
-                        ? 'bg-rose-600 text-white shadow-lg ring-4 ring-rose-300/60 animate-pulse'
-                        : 'bg-gradient-to-br from-emerald-500 to-sky-600 text-white shadow-md hover:opacity-95'
+                        ? 'bg-rose-600 text-white shadow-lg ring-4 ring-rose-300/70 animate-pulse'
+                        : transcribing
+                          ? 'bg-amber-500 text-white shadow-md'
+                          : 'bg-gradient-to-br from-emerald-500 to-sky-600 text-white shadow-md hover:opacity-95'
                     }`}
                   >
-                    {assistantPrefs.micEnabled ? (
-                      <Mic className="w-5 h-5" />
-                    ) : (
+                    {!assistantPrefs.micEnabled ? (
                       <MicOff className="w-5 h-5" />
+                    ) : listening ? (
+                      <Square className="w-4 h-4 fill-current" />
+                    ) : transcribing ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Mic className="w-5 h-5" />
                     )}
                   </button>
 
@@ -1504,20 +1786,31 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                     type="text"
                     value={inputText}
                     disabled={parentalLimitReached}
-                    onChange={(e) => setInputText(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (listening) {
+                        micCancelledRef.current = true;
+                        speechInputService.cancelListening();
+                        setMicState('idle');
+                        setInterimText('');
+                      }
+                      setInputText(val);
+                    }}
                     placeholder={
-                      mode === 'oral_quiz'
-                        ? 'اكتب أو قل إجابتك الشفهية...'
-                        : mode === 'feynman'
-                          ? 'اشرح الفكرة بكلماتك...'
-                          : 'اسأل فرح عن هذا الدرس...'
+                      listening
+                        ? 'تحدّث الآن أو عدّل النص بيدك...'
+                        : mode === 'oral_quiz'
+                          ? 'اكتب أو قل إجابتك الشفهية...'
+                          : mode === 'feynman'
+                            ? 'اشرح الفكرة بكلماتك...'
+                            : 'اسأل فرح عن هذا الدرس...'
                     }
                     className="flex-1 min-w-0 h-12 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
                   />
 
                   <button
                     type="submit"
-                    disabled={!inputText.trim() || streaming || parentalLimitReached}
+                    disabled={!inputText.trim() || streaming || parentalLimitReached || transcribing}
                     aria-label="إرسال"
                     className="w-12 h-12 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shrink-0 disabled:opacity-40 transition-colors"
                   >
@@ -1563,6 +1856,22 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 <LocalAiToggleControl variant="dark" showBadge />
                 <button
                   type="button"
+                  onClick={toggleAutoSpeakReplies}
+                  aria-label={autoSpeakReplies ? 'إيقاف الصوت التلقائي' : 'تفعيل الصوت التلقائي'}
+                  className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors ${
+                    autoSpeakReplies && !voicePrefs.appMuted
+                      ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
+                      : 'bg-white/10 border-white/20 text-slate-300'
+                  }`}
+                >
+                  {autoSpeakReplies && !voicePrefs.appMuted ? (
+                    <Volume2 className="w-4 h-4" />
+                  ) : (
+                    <VolumeX className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     setVoiceModeOpen(false);
                     setIsOpen(true);
@@ -1575,7 +1884,7 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    speechInputService.stopListening();
+                    handleCancelMic();
                     AIOrchestrator.stopAllSpeech();
                     setVoiceModeOpen(false);
                     setIsOpen(false);
@@ -1619,8 +1928,8 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                 <p className="text-sm font-extrabold text-emerald-300">
                   {voiceState === 'listening'
                     ? transcribing
-                      ? 'أُفرّغ كلامك الآن...'
-                      : 'فرح تستمع إليك...'
+                      ? 'جارٍ معالجة كلامك...'
+                      : `أستمع إليك الآن (${formatMicTimer(micSeconds)})`
                     : voiceState === 'thinking'
                       ? 'فرح تفكّر في الإجابة...'
                       : voiceState === 'speaking'
@@ -1668,7 +1977,12 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
 
               {/* Voice Playback Controls in Fullscreen */}
               {queueState.status !== 'idle' && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {queueState.fellBackToDevice && (
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[11px] font-bold">
+                      تم استعمال صوت الجهاز
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -1694,41 +2008,60 @@ export const FarahAssistant: React.FC<FarahAssistantProps> = ({
                   <button
                     type="button"
                     onClick={() => speechQueue.stop()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-500/35 text-xs font-extrabold"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 text-xs font-extrabold"
                   >
                     <Square className="w-3.5 h-3.5 fill-current" />
-                    <span>إيقاف</span>
+                    <span>إيقاف النطق</span>
                   </button>
                 </div>
               )}
             </div>
 
             {/* Bottom Controls */}
-            <div className="flex items-center justify-center gap-5 pt-2">
-              <button
-                type="button"
-                disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none' || !lesson}
-                onClick={() => {
-                  setMode('oral_quiz');
-                  void handleAskOralQuestion();
-                }}
-                className="px-4 py-3 rounded-2xl bg-white/12 hover:bg-white/20 text-xs font-extrabold disabled:opacity-40"
-              >
-                اختبرني شفهياً
-              </button>
+            <div className="flex items-center justify-center gap-4 pt-2">
+              {listening ? (
+                <button
+                  type="button"
+                  onClick={handleCancelMic}
+                  className="inline-flex items-center gap-1.5 px-4 py-3 rounded-2xl bg-white/12 hover:bg-rose-500/30 text-xs font-extrabold"
+                >
+                  <X className="w-4 h-4" />
+                  <span>إلغاء</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={streaming || parentalLimitReached || orchestrator.activeSource === 'none' || !lesson}
+                  onClick={() => {
+                    setMode('oral_quiz');
+                    void handleAskOralQuestion();
+                  }}
+                  className="px-4 py-3 rounded-2xl bg-white/12 hover:bg-white/20 text-xs font-extrabold disabled:opacity-40"
+                >
+                  اختبرني شفهياً
+                </button>
+              )}
 
               <button
                 type="button"
-                disabled={!assistantPrefs.micEnabled || parentalLimitReached || orchestrator.activeSource === 'none'}
+                disabled={!assistantPrefs.micEnabled || parentalLimitReached || orchestrator.activeSource === 'none' || transcribing}
                 onClick={() => handleMicPress(true)}
-                aria-label={listening ? 'إيقاف الاستماع' : 'ابدأ التحدث'}
+                aria-label={listening ? 'إيقاف وإرسال الصوت' : 'ابدأ التحدث'}
                 className={`w-20 h-20 rounded-full flex items-center justify-center shadow-2xl transition-transform active:scale-95 disabled:opacity-40 ${
                   listening
-                    ? 'bg-rose-600 ring-8 ring-rose-400/40 animate-pulse'
-                    : 'bg-gradient-to-br from-emerald-400 to-sky-500 text-slate-950'
+                    ? 'bg-rose-600 ring-8 ring-rose-400/40 animate-pulse text-white'
+                    : transcribing
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-gradient-to-br from-emerald-400 to-sky-500 text-slate-950'
                 }`}
               >
-                <Mic className="w-9 h-9" />
+                {listening ? (
+                  <Square className="w-7 h-7 fill-current" />
+                ) : transcribing ? (
+                  <Loader2 className="w-8 h-8 animate-spin" />
+                ) : (
+                  <Mic className="w-9 h-9" />
+                )}
               </button>
 
               <button

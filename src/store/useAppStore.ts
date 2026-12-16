@@ -39,7 +39,8 @@ export const DEFAULT_VOICE_PREFS: VoicePreferences = {
 export const DEFAULT_ASSISTANT_PREFS: AssistantPreferences = {
   enabled: true,
   micEnabled: true,
-  voiceSource: 'ai',
+  voiceSource: 'device',
+  autoSpeakReplies: true,
   speechRate: 0.95,
   shareFirstNameWithAi: true,
   parentalModeEnabled: false,

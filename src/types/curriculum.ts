@@ -373,12 +373,17 @@ export interface FarahChatMessage {
   createdAt: number;
   oralEval?: OralEvaluationResult;
   mistakePlan?: MistakeAnalysisResult;
+  source?: 'online' | 'local';
+  modelUsed?: string;
+  localReason?: string;
+  localReasonCode?: 'no_key' | 'offline' | 'manual_local' | 'online_failed';
 }
 
 export interface AssistantPreferences {
   enabled: boolean;
   micEnabled: boolean;
   voiceSource: AssistantVoiceSource;
+  autoSpeakReplies?: boolean;
   speechRate: number;
   shareFirstNameWithAi: boolean;
   parentalModeEnabled: boolean;

@@ -249,11 +249,18 @@ export default function App() {
     );
   }
 
+  const notifyAppNavigated = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('farah-app:navigated'));
+    }
+  };
+
   const openLesson = (
     subject: CurriculumSubject,
     lesson: CurriculumLesson,
     initialCard = 0
   ) => {
+    notifyAppNavigated();
     setIsPlayingGame(false);
     setActiveLessonCtx({ subject, lesson, initialCard });
   };
@@ -326,11 +333,13 @@ export default function App() {
       activeProfile.level,
       cardHintOrQuery
     );
+    notifyAppNavigated();
     setIsPlayingGame(false);
     setActiveLessonCtx({ subject: targetSubj, lesson: finalLesson, initialCard });
   };
 
   const handlePlayGamesForLesson = (subject: CurriculumSubject, lesson: CurriculumLesson) => {
+    notifyAppNavigated();
     setActiveLessonCtx(null);
     setActiveCardTitle('');
     setGamesInitialFocus({
@@ -342,6 +351,7 @@ export default function App() {
   };
 
   const navigate = (next: ActiveRoute) => {
+    notifyAppNavigated();
     setIsPlayingGame(false);
     setActiveLessonCtx(null);
     setActiveCardTitle('');

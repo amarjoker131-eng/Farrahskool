@@ -1291,7 +1291,8 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                 setCopiedDiagnostic(false);
                 setTestingConnection(true);
                 try {
-                  const keyToTest = apiKeyDraft.trim() || getActiveApiKeySync().trim();
+                  const typedKey = apiKeyDraft.trim();
+                  const keyToTest = typedKey || getActiveApiKeySync().trim();
                   const result = await testConfiguredAiConnection({
                     provider: aiProviderDraft,
                     model: aiModelDraft.trim(),
@@ -1299,12 +1300,31 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                     customBaseUrl: customBaseUrlDraft,
                   });
                   if (result.ok) {
-                    if (result.modelUsed && result.modelUsed !== aiModelDraft && aiProviderDraft !== 'app_server') {
-                      setAiModelDraft(result.modelUsed);
+                    const effectiveModel =
+                      result.modelUsed && aiProviderDraft !== 'app_server'
+                        ? result.modelUsed
+                        : aiModelDraft.trim();
+                    if (effectiveModel && effectiveModel !== aiModelDraft && aiProviderDraft !== 'app_server') {
+                      setAiModelDraft(effectiveModel);
+                    }
+                    if (aiProviderDraft !== 'app_server' && keyToTest) {
+                      await saveUserApiKey(keyToTest, persistKeyDraft);
+                      setSavedMaskedKey(maskApiKey(keyToTest));
+                      if (typedKey) {
+                        setApiKeyDraft('');
+                        setShowKeyText(false);
+                      }
+                      updateAiConfig({
+                        provider: aiProviderDraft,
+                        model: effectiveModel,
+                        customBaseUrl: customBaseUrlDraft.trim().replace(/\/+$/, ''),
+                        persistKeyOnDevice: persistKeyDraft,
+                      });
+                      void AIOrchestrator.refreshCapabilities();
                     }
                     setAiStatusFeedback({
                       type: 'success',
-                      text: `✓ يعمل بنموذج ${result.modelUsed || aiModelDraft || selectedCatalog.name}${
+                      text: `✓ يعمل وتم تفعيله بنموذج ${result.modelUsed || aiModelDraft || selectedCatalog.name}${
                         result.switchedFrom ? ` (تم التبديل تلقائياً من ${result.switchedFrom})` : ''
                       } · ${result.latencyMs ?? 0} مللي ثانية`,
                     });

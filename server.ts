@@ -727,11 +727,102 @@ async function startServer() {
     }
   });
 
-  // 5. Warm Female Arabic Teacher TTS ("صوت فرح الذكي" via Gemini TTS)
+  const cachedServerTtsModels: { ids: string[]; fetchedAt: number } = {
+    ids: [],
+    fetchedAt: 0,
+  };
+
+  async function resolveDynamicServerTtsModels(apiKey: string): Promise<string[]> {
+    const now = Date.now();
+    if (cachedServerTtsModels.ids.length > 0 && now - cachedServerTtsModels.fetchedAt < 10 * 60_000) {
+      return cachedServerTtsModels.ids;
+    }
+    try {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+        method: 'GET',
+        headers: { 'x-goog-api-key': apiKey },
+      });
+      if (!res.ok) return cachedServerTtsModels.ids;
+      const json = (await res.json()) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      const candidates = (json.models || [])
+        .filter((m) => {
+          const id = (m.name || '').replace(/^models\//, '').toLowerCase();
+          const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+          return id.includes('tts') && methods.includes('generateContent');
+        })
+        .map((m) => (m.name || '').replace(/^models\//, '').trim())
+        .filter(Boolean);
+
+      const scoreTts = (id: string) => {
+        const l = id.toLowerCase();
+        const tier = l.includes('flash-lite-tts') ? 0 : l.includes('flash-tts') ? 1 : 2;
+        const ver = l.match(/(\d+)(?:\.(\d+))?/);
+        const maj = Number(ver?.[1] || 0);
+        const min = Number(ver?.[2] || 0);
+        return { tier, maj, min };
+      };
+
+      candidates.sort((a, b) => {
+        const sa = scoreTts(a);
+        const sb = scoreTts(b);
+        return sa.tier - sb.tier || sb.maj - sa.maj || sb.min - sa.min || a.localeCompare(b);
+      });
+
+      if (candidates.length > 0) {
+        cachedServerTtsModels.ids = Array.from(new Set(candidates));
+        cachedServerTtsModels.fetchedAt = now;
+      }
+    } catch {
+      // Keep any previous cache
+    }
+    return cachedServerTtsModels.ids;
+  }
+
+  function ensureWavBase64FromInlineAudio(base64Audio: string, mimeType?: string): string {
+    const rawBuf = Buffer.from(base64Audio, 'base64');
+    const hasRiffHeader =
+      rawBuf.length >= 12 &&
+      rawBuf[0] === 0x52 &&
+      rawBuf[1] === 0x49 &&
+      rawBuf[2] === 0x46 &&
+      rawBuf[3] === 0x46 &&
+      rawBuf[8] === 0x57 &&
+      rawBuf[9] === 0x41 &&
+      rawBuf[10] === 0x56 &&
+      rawBuf[11] === 0x45;
+    if (hasRiffHeader) return base64Audio;
+
+    const rateMatch = (mimeType || '').match(/rate=(\d+)/i);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+    const channels = 1;
+    const bitsPerSample = 16;
+    const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+    const blockAlign = (channels * bitsPerSample) / 8;
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0);
+    header.writeUInt32LE(36 + rawBuf.length, 4);
+    header.write('WAVE', 8);
+    header.write('fmt ', 12);
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(channels, 22);
+    header.writeUInt32LE(sampleRate, 24);
+    header.writeUInt32LE(byteRate, 28);
+    header.writeUInt16LE(blockAlign, 32);
+    header.writeUInt16LE(bitsPerSample, 34);
+    header.write('data', 36);
+    header.writeUInt32LE(rawBuf.length, 40);
+    return Buffer.concat([header, rawBuf]).toString('base64');
+  }
+
+  // 5. Warm Female Arabic Teacher TTS ("صوت فرح الذكي" via dynamic Gemini TTS)
   app.post('/api/ai/tts', async (req, res) => {
     if (!checkRateLimit(req, res)) return;
     const ttsAi = getTtsAiClient();
-    if (!ttsAi) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!ttsAi || !apiKey || apiKey === 'MY_GEMINI_API_KEY') {
       res.status(503).json({
         error: 'خدمة النطق السحابي غير مفعلة حالياً لأن مفتاح GEMINI_API_KEY غير مضبوط في الخادم.',
       });
@@ -751,49 +842,64 @@ async function startServer() {
       return;
     }
 
-    try {
-      const response = await ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: cleanText,
-                speechMetadata: {
-                  style: 'Warm, cheerful, gentle Algerian Arabic female teacher speaking clearly and encouragingly to a student',
+    const ttsModels = await resolveDynamicServerTtsModels(apiKey);
+    if (ttsModels.length === 0) {
+      res.status(404).json({ error: 'لا يتوفر نموذج نطق ذكي حالياً لدى المزود.' });
+      return;
+    }
+
+    let lastStatus = 502;
+    let lastMsg = 'تعذر توليد الصوت السحابي حالياً.';
+    for (const ttsModel of ttsModels) {
+      try {
+        const response = await ttsAi.models.generateContent({
+          model: ttsModel,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: cleanText,
+                  speechMetadata: {
+                    style: 'Warm, cheerful, gentle Algerian Arabic female teacher speaking clearly and encouragingly to a student',
+                  },
                 },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: 'Kore' },
               },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: 'Kore' },
             },
           },
-        },
-      });
+        });
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        res.status(502).json({ error: 'تعذر توليد الصوت السحابي حالياً.' });
+        const parts = response.candidates?.[0]?.content?.parts ?? [];
+        const inline = parts.find((p) => Boolean(p?.inlineData?.data))?.inlineData;
+        if (!inline?.data) {
+          continue;
+        }
+
+        const wavBase64 = ensureWavBase64FromInlineAudio(inline.data, inline.mimeType);
+        if (ttsAudioCache.size >= TTS_CACHE_MAX) {
+          const oldestKey = ttsAudioCache.keys().next().value;
+          if (oldestKey) ttsAudioCache.delete(oldestKey);
+        }
+        ttsAudioCache.set(cleanText, wavBase64);
+
+        res.json({ audioBase64: wavBase64, mimeType: 'audio/wav', cached: false });
         return;
+      } catch (err) {
+        const extracted = extractGeminiErrorMessage(err);
+        lastStatus = extracted.status;
+        lastMsg = extracted.message;
       }
-
-      if (ttsAudioCache.size >= TTS_CACHE_MAX) {
-        const oldestKey = ttsAudioCache.keys().next().value;
-        if (oldestKey) ttsAudioCache.delete(oldestKey);
-      }
-      ttsAudioCache.set(cleanText, base64Audio);
-
-      res.json({ audioBase64: base64Audio, mimeType: 'audio/wav', cached: false });
-    } catch (err) {
-      const { status, message } = extractGeminiErrorMessage(err);
-      res.status(status).json({ error: message });
     }
+
+    res.status(lastStatus).json({ error: lastMsg });
   });
 
   // 6. Farah Voice/Text Assistant — Streaming SSE Chat & Quick Tasks

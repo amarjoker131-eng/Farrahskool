@@ -285,6 +285,7 @@ export async function streamFarahChat(
   },
   callbacks: {
     onDelta: (fullTextSoFar: string, chunk: string) => void;
+    onModelUsed?: (model: string) => void;
     signal?: AbortSignal;
   }
 ): Promise<string> {
@@ -324,6 +325,8 @@ export async function streamFarahChat(
       callbacks
     );
   }
+
+  callbacks.onModelUsed?.('خادم التطبيق');
 
   const payload = {
     studentFirstName: firstName,
@@ -402,6 +405,7 @@ export async function requestOralQuestion(params: {
   subject?: CurriculumSubject | null;
   lesson: CurriculumLesson;
   askedQuestions: string[];
+  onModelUsed?: (model: string) => void;
 }): Promise<OralQuestionResult> {
   ensureOnline();
   const firstName = getSafeAiFirstName(params.profile, params.shareFirstNameWithAi);
@@ -432,6 +436,7 @@ export async function requestOralQuestion(params: {
       userPrompt: 'ولّد سؤالاً شفهياً واحداً قصيراً ومشجعاً.',
       jsonSchemaHint:
         '{"question": "string", "hint": "string", "expectedKeyPoints": ["string"]}',
+      onModelUsed: params.onModelUsed,
     });
     return {
       question: raw.question || `ما الفكرة الرئيسية في درس ${params.lesson.title}؟`,
@@ -440,6 +445,7 @@ export async function requestOralQuestion(params: {
     };
   }
 
+  params.onModelUsed?.('خادم التطبيق');
   return postJson<OralQuestionResult>('/api/ai/farah/oral-question', {
     studentFirstName: firstName,
     level: params.profile.level,
@@ -460,6 +466,7 @@ export async function evaluateOralAnswer(params: {
   question?: string;
   studentAnswer: string;
   mode: 'oral_quiz' | 'feynman';
+  onModelUsed?: (model: string) => void;
 }): Promise<OralEvaluationResult> {
   ensureOnline();
   const firstName = getSafeAiFirstName(params.profile, params.shareFirstNameWithAi);
@@ -490,6 +497,7 @@ export async function evaluateOralAnswer(params: {
       userPrompt,
       jsonSchemaHint:
         '{"score": 8, "whatWasRight": ["string"], "whatToFix": ["string"], "encouragement": "string"}',
+      onModelUsed: params.onModelUsed,
     });
 
     const rawScore = Number(raw.score ?? 7);
@@ -503,6 +511,7 @@ export async function evaluateOralAnswer(params: {
     };
   }
 
+  params.onModelUsed?.('خادم التطبيق');
   const res = await postJson<OralEvaluationResult>('/api/ai/farah/evaluate-oral', {
     studentFirstName: firstName,
     level: params.profile.level,
@@ -528,6 +537,7 @@ export async function analyzeMistakesWithFarah(params: {
   subjectName?: string;
   lessonTitle?: string;
   mistakes: MistakeRecord[];
+  onModelUsed?: (model: string) => void;
 }): Promise<MistakeAnalysisResult> {
   ensureOnline();
   const firstName = getSafeAiFirstName(params.profile, params.shareFirstNameWithAi);
@@ -558,6 +568,7 @@ export async function analyzeMistakesWithFarah(params: {
       userPrompt: `قائمة أخطاء التلميذ:\n${formattedMistakes}`,
       jsonSchemaHint:
         '{"summary": "string", "studyPlan": ["string"], "focusedExercises": [{"question": "string", "hint": "string", "answer": "string"}], "encouragement": "string"}',
+      onModelUsed: params.onModelUsed,
     });
 
     return {
@@ -568,6 +579,7 @@ export async function analyzeMistakesWithFarah(params: {
     };
   }
 
+  params.onModelUsed?.('خادم التطبيق');
   return postJson<MistakeAnalysisResult>('/api/ai/farah/analyze-mistakes', {
     studentFirstName: firstName,
     level: params.profile.level,
@@ -598,7 +610,16 @@ export async function transcribeAudioWithGemini(params: {
   return (data.text || '').trim();
 }
 
-export async function fetchFarahCloudTts(text: string, signal?: AbortSignal): Promise<string | null> {
+export interface FarahCloudTtsAudio {
+  audioBase64: string;
+  mimeType: string;
+  modelUsed?: string;
+}
+
+export async function fetchFarahCloudTts(
+  text: string,
+  signal?: AbortSignal
+): Promise<FarahCloudTtsAudio | null> {
   if (!isOnline()) return null;
   const clean = text.trim().slice(0, 600);
   if (!clean) return null;
@@ -614,7 +635,11 @@ export async function fetchFarahCloudTts(text: string, signal?: AbortSignal): Pr
       signal
     );
     if (!data.audioBase64) return null;
-    return `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
+    return {
+      audioBase64: data.audioBase64,
+      mimeType: data.mimeType || 'audio/wav',
+      modelUsed: 'server-tts',
+    };
   } catch {
     return null;
   }

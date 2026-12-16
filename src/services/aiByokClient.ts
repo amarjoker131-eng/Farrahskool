@@ -245,6 +245,25 @@ function extractVersionScore(id: string): [number, number, number] {
   return [0, 0, 1];
 }
 
+function sortGeminiTtsModels(modelIds: string[]): string[] {
+  const getTtsTier = (id: string): number => {
+    const l = id.toLowerCase();
+    if (l.includes('flash-lite-tts')) return 0;
+    if (l.includes('flash-tts')) return 1;
+    return 2;
+  };
+  return [...modelIds].sort((a, b) => {
+    const tierDiff = getTtsTier(a) - getTtsTier(b);
+    if (tierDiff !== 0) return tierDiff;
+    const [aMaj, aMin, aStab] = extractVersionScore(a);
+    const [bMaj, bMin, bStab] = extractVersionScore(b);
+    if (bMaj !== aMaj) return bMaj - aMaj;
+    if (bMin !== aMin) return bMin - aMin;
+    if (bStab !== aStab) return bStab - aStab;
+    return a.length - b.length || a.localeCompare(b);
+  });
+}
+
 function sortGeminiTextModels(models: AiModelOption[]): AiModelOption[] {
   const getTier = (id: string): number => {
     const l = id.toLowerCase();
@@ -385,9 +404,10 @@ export async function fetchAvailableModels(params: {
       }
 
       const sorted = sortGeminiTextModels(textModels);
+      const sortedTts = sortGeminiTtsModels(Array.from(new Set(ttsModels)));
       setCachedDynamicModels('google_gemini', sorted);
-      if (ttsModels.length > 0) {
-        setCachedGeminiTtsModels(ttsModels);
+      if (sortedTts.length > 0) {
+        setCachedGeminiTtsModels(sortedTts);
       }
 
       if (sorted.length === 0) {
@@ -778,10 +798,11 @@ export async function streamByokChat(
   },
   callbacks: {
     onDelta: (fullTextSoFar: string, chunk: string) => void;
+    onModelUsed?: (model: string) => void;
     signal?: AbortSignal;
   }
 ): Promise<string> {
-  const { result } = await runWithModelFallback(creds, async (activeCreds) => {
+  const { result, modelUsed } = await runWithModelFallback(creds, async (activeCreds) => {
     if (activeCreds.provider === 'google_gemini') {
       const url = `${activeCreds.baseUrl}/models/${encodeURIComponent(activeCreds.model)}:streamGenerateContent?alt=sse`;
       const res = await fetch(url, {
@@ -927,6 +948,7 @@ export async function streamByokChat(
     return stripReasoningTags(rawAccumulated) || 'لم أتمكن من صياغة رد واضح.';
   });
 
+  callbacks.onModelUsed?.(modelUsed);
   return result;
 }
 
@@ -1011,12 +1033,14 @@ export async function callByokText(
     systemInstruction: string;
     messages: ByokChatMessage[];
     maxTokens?: number;
+    onModelUsed?: (model: string) => void;
   },
   signal?: AbortSignal
 ): Promise<string> {
-  const { result } = await runWithModelFallback(creds, (activeCreds) =>
+  const { result, modelUsed } = await runWithModelFallback(creds, (activeCreds) =>
     callSingleModelText(activeCreds, params, signal)
   );
+  params.onModelUsed?.(modelUsed);
   return result;
 }
 
@@ -1028,6 +1052,7 @@ export async function callByokJson<T>(
     jsonSchemaHint: string;
     imageBase64?: string;
     imageMimeType?: string;
+    onModelUsed?: (model: string) => void;
   },
   signal?: AbortSignal
 ): Promise<T> {
@@ -1035,7 +1060,7 @@ export async function callByokJson<T>(
   const cleanImageB64 = params.imageBase64?.trim();
   const safeImageMime = params.imageMimeType?.trim() || 'image/jpeg';
 
-  const { result } = await runWithModelFallback(creds, async (activeCreds) => {
+  const { result, modelUsed } = await runWithModelFallback(creds, async (activeCreds) => {
     if (activeCreds.provider === 'google_gemini') {
       const url = `${activeCreds.baseUrl}/models/${encodeURIComponent(activeCreds.model)}:generateContent`;
       const parts: Array<Record<string, unknown>> = [];
@@ -1128,6 +1153,7 @@ export async function callByokJson<T>(
     return extractJsonFromText<T>(txt);
   });
 
+  params.onModelUsed?.(modelUsed);
   return result;
 }
 
@@ -1234,16 +1260,22 @@ export async function callByokTranscribe(
   );
 }
 
+export interface CloudTtsPayload {
+  audioBase64: string;
+  mimeType: string;
+  modelUsed: string;
+}
+
 export async function callByokGeminiTts(
   creds: ResolvedByokCredentials,
   text: string,
   signal?: AbortSignal
-): Promise<string | null> {
+): Promise<CloudTtsPayload | null> {
   if (creds.provider !== 'google_gemini') {
     return null;
   }
 
-  let ttsModels = getCachedGeminiTtsModels();
+  let ttsModels = sortGeminiTtsModels(getCachedGeminiTtsModels());
   if (ttsModels.length === 0) {
     await fetchAvailableModels({
       provider: 'google_gemini',
@@ -1251,7 +1283,7 @@ export async function callByokGeminiTts(
       customBaseUrl: creds.baseUrl,
       signal,
     }).catch(() => undefined);
-    ttsModels = getCachedGeminiTtsModels();
+    ttsModels = sortGeminiTtsModels(getCachedGeminiTtsModels());
   }
 
   for (const ttsModel of ttsModels) {
@@ -1283,12 +1315,17 @@ export async function callByokGeminiTts(
           content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
         }>;
       };
-      const inline = json.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const parts = json.candidates?.[0]?.content?.parts ?? [];
+      const inline = parts.find((p) => Boolean(p?.inlineData?.data))?.inlineData;
       if (inline?.data) {
-        return `data:${inline.mimeType || 'audio/wav'};base64,${inline.data}`;
+        return {
+          audioBase64: inline.data,
+          mimeType: inline.mimeType || 'audio/L16;codec=pcm;rate=24000',
+          modelUsed: ttsModel,
+        };
       }
     } catch {
-      // Fall back gracefully to device TTS
+      // Fall back gracefully to next TTS model or device TTS
     }
   }
   return null;

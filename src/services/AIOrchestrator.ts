@@ -39,6 +39,7 @@ import {
 } from './aiService';
 
 export type ActiveAiSource = 'online' | 'local' | 'none';
+export type LocalReasonCode = 'no_key' | 'offline' | 'manual_local' | 'online_failed';
 
 export interface OrchestratorSnapshot {
   aiMode: AiResponderMode;
@@ -46,6 +47,8 @@ export interface OrchestratorSnapshot {
   online: boolean;
   hasOnlineConfig: boolean;
   activeSource: ActiveAiSource;
+  localReasonCode?: LocalReasonCode;
+  localReason?: string;
   inFlightOnlineCount: number;
   serverAiReady: boolean | null;
 }
@@ -143,12 +146,28 @@ function computeSnapshot(): OrchestratorSnapshot {
   const hasOnlineConfig = hasOnlineKeyOrServerSync(state.aiConfig);
 
   let activeSource: ActiveAiSource;
+  let localReasonCode: LocalReasonCode | undefined;
+  let localReason: string | undefined;
+
   if (aiMode === 'local_only') {
     activeSource = 'local';
+    localReasonCode = 'manual_local';
+    localReason = 'تم اختيار الوضع المحلي يدوياً';
   } else if (aiMode === 'online_only') {
     activeSource = online && hasOnlineConfig ? 'online' : 'none';
   } else {
-    activeSource = online && hasOnlineConfig ? 'online' : 'local';
+    if (online && hasOnlineConfig) {
+      activeSource = 'online';
+    } else {
+      activeSource = 'local';
+      if (!online) {
+        localReasonCode = 'offline';
+        localReason = 'لا يوجد اتصال بالإنترنت';
+      } else {
+        localReasonCode = 'no_key';
+        localReason = 'لا يوجد مفتاح API صالح مفعّل';
+      }
+    }
   }
 
   return {
@@ -157,6 +176,8 @@ function computeSnapshot(): OrchestratorSnapshot {
     online,
     hasOnlineConfig,
     activeSource,
+    localReasonCode,
+    localReason,
     inFlightOnlineCount,
     serverAiReady,
   };
@@ -170,6 +191,8 @@ function notifySnapshotChanged(): void {
     next.online !== currentSnapshot.online ||
     next.hasOnlineConfig !== currentSnapshot.hasOnlineConfig ||
     next.activeSource !== currentSnapshot.activeSource ||
+    next.localReasonCode !== currentSnapshot.localReasonCode ||
+    next.localReason !== currentSnapshot.localReason ||
     next.inFlightOnlineCount !== currentSnapshot.inFlightOnlineCount ||
     next.serverAiReady !== currentSnapshot.serverAiReady;
 
@@ -378,6 +401,22 @@ async function resolveResponderSourceAsync(): Promise<OrchestratorSnapshot> {
   }
   notifySnapshotChanged();
   return currentSnapshot;
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (err instanceof AiOrchestratorUnavailableError && err.code === 'CANCELLED_OR_STALE') {
+    return true;
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return true;
+  }
+  return false;
+}
+
+function formatOnlineFailureReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message.trim() : 'تعذر الاتصال بالنموذج';
+  const clean = raw.replace(/\s+/g, ' ').slice(0, 85);
+  return `فشل النموذج المتصل (${clean})`;
 }
 
 // ============================================================================
@@ -661,6 +700,16 @@ export const AIOrchestrator = {
     return true;
   },
 
+  /**
+   * يُستعمل لقراءة ردود المساعد فرح عبر صوت الجهاز (حتى في وضع الإنترنت فقط إذا فشل الصوت السحابي أو كان صوت الجهاز مختاراً)،
+   * دون كسر حظر عبارات التشجيع المحلي الجاهزة.
+   */
+  canUseDeviceTtsForReply(): boolean {
+    const snap = computeSnapshot();
+    if (snap.inFlightOnlineCount > 0) return false;
+    return true;
+  },
+
   canUseLocalEncouragement(): boolean {
     const snap = computeSnapshot();
     if (!snap.localEnabled) return false;
@@ -711,7 +760,13 @@ export const AIOrchestrator = {
       onDelta: (fullTextSoFar: string, chunk: string) => void;
       signal?: AbortSignal;
     }
-  ): Promise<{ text: string; source: ActiveAiSource }> {
+  ): Promise<{
+    text: string;
+    source: ActiveAiSource;
+    modelUsed?: string;
+    localReasonCode?: LocalReasonCode;
+    localReason?: string;
+  }> {
     const channel = params.channelKey ?? 'farah_stream';
     const lastContent = params.messages[params.messages.length - 1]?.content ?? '';
     const sig = `${params.taskType ?? 'chat'}:${params.lesson?.id ?? 'gen'}:${lastContent.trim()}`;
@@ -751,13 +806,19 @@ export const AIOrchestrator = {
           messages: params.messages,
         });
         callbacks.onDelta(localText, localText);
-        return { text: localText, source: 'local' };
+        return {
+          text: localText,
+          source: 'local',
+          localReasonCode: snap.localReasonCode ?? 'no_key',
+          localReason: snap.localReason ?? 'لا يوجد مفتاح API صالح مفعّل',
+        };
       }
 
       // Online responder
       inFlightOnlineCount += 1;
       stopAllRegisteredAudio();
       notifySnapshotChanged();
+      let actualModelUsed = useAppStore.getState().aiConfig.model || undefined;
       try {
         const text = await streamFarahChat(
           {
@@ -775,6 +836,9 @@ export const AIOrchestrator = {
               if (!isRequestStillCurrent(channel, req.requestId, 'online')) return;
               callbacks.onDelta(fullSoFar, chunk);
             },
+            onModelUsed: (m) => {
+              if (m) actualModelUsed = m;
+            },
           }
         );
 
@@ -784,7 +848,27 @@ export const AIOrchestrator = {
             code: 'CANCELLED_OR_STALE',
           });
         }
-        return { text, source: 'online' };
+        return { text, source: 'online', modelUsed: actualModelUsed };
+      } catch (err) {
+        if (!isAbortLikeError(err) && snap.aiMode === 'auto' && !req.signal.aborted) {
+          const reason = formatOnlineFailureReason(err);
+          const localText = buildLocalChatReply({
+            profile: params.profile,
+            shareFirstNameWithAi: params.shareFirstNameWithAi,
+            lesson: params.lesson,
+            cardTitle: params.cardTitle,
+            taskType: params.taskType,
+            messages: params.messages,
+          });
+          callbacks.onDelta(localText, localText);
+          return {
+            text: localText,
+            source: 'local',
+            localReasonCode: 'online_failed',
+            localReason: reason,
+          };
+        }
+        throw err;
       } finally {
         inFlightOnlineCount = Math.max(0, inFlightOnlineCount - 1);
         notifySnapshotChanged();
@@ -800,7 +884,13 @@ export const AIOrchestrator = {
     subject?: CurriculumSubject | null;
     lesson: CurriculumLesson;
     askedQuestions: string[];
-  }): Promise<{ result: OralQuestionResult; source: ActiveAiSource }> {
+  }): Promise<{
+    result: OralQuestionResult;
+    source: ActiveAiSource;
+    modelUsed?: string;
+    localReasonCode?: LocalReasonCode;
+    localReason?: string;
+  }> {
     const channel = 'farah_oral_q';
     const sig = `oral_q:${params.lesson.id}:${params.askedQuestions.length}`;
     const req = beginChannelRequest(channel, sig);
@@ -828,21 +918,42 @@ export const AIOrchestrator = {
             askedQuestions: params.askedQuestions,
           }),
           source: 'local',
+          localReasonCode: snap.localReasonCode ?? 'no_key',
+          localReason: snap.localReason ?? 'لا يوجد مفتاح API صالح مفعّل',
         };
       }
 
       inFlightOnlineCount += 1;
       stopAllRegisteredAudio();
       notifySnapshotChanged();
+      let actualModelUsed = useAppStore.getState().aiConfig.model || undefined;
       try {
-        const result = await requestOralQuestion(params);
+        const result = await requestOralQuestion({
+          ...params,
+          onModelUsed: (m) => {
+            if (m) actualModelUsed = m;
+          },
+        });
         if (!isRequestStillCurrent(channel, req.requestId, 'online')) {
           throw new AiOrchestratorUnavailableError({
             message: 'تم تجاهل سؤال قديم.',
             code: 'CANCELLED_OR_STALE',
           });
         }
-        return { result, source: 'online' };
+        return { result, source: 'online', modelUsed: actualModelUsed };
+      } catch (err) {
+        if (!isAbortLikeError(err) && snap.aiMode === 'auto') {
+          return {
+            result: buildLocalOralQuestion({
+              lesson: params.lesson,
+              askedQuestions: params.askedQuestions,
+            }),
+            source: 'local',
+            localReasonCode: 'online_failed',
+            localReason: formatOnlineFailureReason(err),
+          };
+        }
+        throw err;
       } finally {
         inFlightOnlineCount = Math.max(0, inFlightOnlineCount - 1);
         notifySnapshotChanged();
@@ -861,7 +972,13 @@ export const AIOrchestrator = {
     expectedKeyPoints?: string[];
     studentAnswer: string;
     mode: 'oral_quiz' | 'feynman';
-  }): Promise<{ result: OralEvaluationResult; source: ActiveAiSource }> {
+  }): Promise<{
+    result: OralEvaluationResult;
+    source: ActiveAiSource;
+    modelUsed?: string;
+    localReasonCode?: LocalReasonCode;
+    localReason?: string;
+  }> {
     const channel = 'farah_oral_eval';
     const sig = `eval:${params.lesson.id}:${params.mode}:${params.studentAnswer.trim()}`;
     const req = beginChannelRequest(channel, sig);
@@ -871,6 +988,20 @@ export const AIOrchestrator = {
         code: 'CANCELLED_OR_STALE',
       });
     }
+
+    const buildLocalEval = () => {
+      const ev = evaluateAnswerLocally({
+        lesson: params.lesson,
+        studentAnswer: params.studentAnswer,
+        expectedPoints: params.expectedKeyPoints,
+      });
+      return {
+        score: Math.max(1, Math.min(10, Math.round(ev.score / 10))),
+        whatWasRight: ev.strengths,
+        whatToFix: ev.missing,
+        encouragement: ev.feedback,
+      };
+    };
 
     try {
       const snap = await resolveResponderSourceAsync();
@@ -883,34 +1014,42 @@ export const AIOrchestrator = {
         });
       }
       if (snap.activeSource === 'local') {
-        const ev = evaluateAnswerLocally({
-          lesson: params.lesson,
-          studentAnswer: params.studentAnswer,
-          expectedPoints: params.expectedKeyPoints,
-        });
         return {
-          result: {
-            score: Math.max(1, Math.min(10, Math.round(ev.score / 10))),
-            whatWasRight: ev.strengths,
-            whatToFix: ev.missing,
-            encouragement: ev.feedback,
-          },
+          result: buildLocalEval(),
           source: 'local',
+          localReasonCode: snap.localReasonCode ?? 'no_key',
+          localReason: snap.localReason ?? 'لا يوجد مفتاح API صالح مفعّل',
         };
       }
 
       inFlightOnlineCount += 1;
       stopAllRegisteredAudio();
       notifySnapshotChanged();
+      let actualModelUsed = useAppStore.getState().aiConfig.model || undefined;
       try {
-        const result = await evaluateOralAnswer(params);
+        const result = await evaluateOralAnswer({
+          ...params,
+          onModelUsed: (m) => {
+            if (m) actualModelUsed = m;
+          },
+        });
         if (!isRequestStillCurrent(channel, req.requestId, 'online')) {
           throw new AiOrchestratorUnavailableError({
             message: 'تم تجاهل تقييم متأخر.',
             code: 'CANCELLED_OR_STALE',
           });
         }
-        return { result, source: 'online' };
+        return { result, source: 'online', modelUsed: actualModelUsed };
+      } catch (err) {
+        if (!isAbortLikeError(err) && snap.aiMode === 'auto') {
+          return {
+            result: buildLocalEval(),
+            source: 'local',
+            localReasonCode: 'online_failed',
+            localReason: formatOnlineFailureReason(err),
+          };
+        }
+        throw err;
       } finally {
         inFlightOnlineCount = Math.max(0, inFlightOnlineCount - 1);
         notifySnapshotChanged();
@@ -926,7 +1065,13 @@ export const AIOrchestrator = {
     subjectName?: string;
     lessonTitle?: string;
     mistakes: MistakeRecord[];
-  }): Promise<{ result: MistakeAnalysisResult; source: ActiveAiSource }> {
+  }): Promise<{
+    result: MistakeAnalysisResult;
+    source: ActiveAiSource;
+    modelUsed?: string;
+    localReasonCode?: LocalReasonCode;
+    localReason?: string;
+  }> {
     const channel = 'farah_mistakes';
     const sig = `mistakes:${params.mistakes.length}:${params.lessonTitle ?? ''}`;
     const req = beginChannelRequest(channel, sig);
@@ -951,21 +1096,39 @@ export const AIOrchestrator = {
         return {
           result: buildLocalMistakeAnalysis(params.mistakes),
           source: 'local',
+          localReasonCode: snap.localReasonCode ?? 'no_key',
+          localReason: snap.localReason ?? 'لا يوجد مفتاح API صالح مفعّل',
         };
       }
 
       inFlightOnlineCount += 1;
       stopAllRegisteredAudio();
       notifySnapshotChanged();
+      let actualModelUsed = useAppStore.getState().aiConfig.model || undefined;
       try {
-        const result = await analyzeMistakesWithFarah(params);
+        const result = await analyzeMistakesWithFarah({
+          ...params,
+          onModelUsed: (m) => {
+            if (m) actualModelUsed = m;
+          },
+        });
         if (!isRequestStillCurrent(channel, req.requestId, 'online')) {
           throw new AiOrchestratorUnavailableError({
             message: 'تم تجاهل تحليل متأخر.',
             code: 'CANCELLED_OR_STALE',
           });
         }
-        return { result, source: 'online' };
+        return { result, source: 'online', modelUsed: actualModelUsed };
+      } catch (err) {
+        if (!isAbortLikeError(err) && snap.aiMode === 'auto') {
+          return {
+            result: buildLocalMistakeAnalysis(params.mistakes),
+            source: 'local',
+            localReasonCode: 'online_failed',
+            localReason: formatOnlineFailureReason(err),
+          };
+        }
+        throw err;
       } finally {
         inFlightOnlineCount = Math.max(0, inFlightOnlineCount - 1);
         notifySnapshotChanged();
